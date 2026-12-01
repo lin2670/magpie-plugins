@@ -1020,7 +1020,16 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       refreshLead: REFRESH_LEAD,
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.refresh) return undefined
-        return locked(() => renewOf(auth))
+        try {
+          return await locked(() => renewOf(auth))
+        } catch (e) {
+          if (e?.signIn === "expired") throw e
+          // the rolling renewal is an optimisation: when the refresh endpoint
+          // is rate-limited, an account whose token is still valid keeps it
+          // (returning undefined means "nothing changed")
+          if (auth.expires && auth.expires - Date.now() > 60_000) return undefined
+          throw e
+        }
       },
       async loader(getAuth) {
         const a = await getAuth()

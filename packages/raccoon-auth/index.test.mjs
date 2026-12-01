@@ -586,6 +586,27 @@ describe("renewal fallback", () => {
     expect(saved.access).toBe(access)
     expect(saved.refreshCooledUntil).toBeGreaterThan(Date.now())
   })
+
+  test("the refresh hook leaves a still-valid account alone when rate-limited", async () => {
+    const day = 86_400_000
+    const access = jwt(20 * day, 30 * day)
+    fake.state.access = access
+    const auth = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access) }
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/auth/v1/refresh")) return Promise.resolve(new Response("{}", { status: 429 }))
+      return realFetch(input, init)
+    }
+    let out
+    try {
+      out = await plugin.auth.refresh(auth)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // "nothing changed" rather than an error: the valid token keeps serving
+    expect(out).toBeUndefined()
+  })
 })
 
 describe("concurrency gate", () => {
