@@ -6,7 +6,7 @@
 // credits). Every request shape is ported from aimod-cc/agent2api (MIT),
 // providers/raccoon, rewritten for magpie's plugin API.
 
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
 // agent2apiAccounts reads the accounts agent2api (aimod-cc) keeps on this
 // machine, to import a sign-in from it: nothing is written there. Returns
@@ -69,18 +69,220 @@ const llmBase = () => env("RACCOON_LLM_BASE_URL", "https://xiaohuanxiong.com/api
 const mainOrigin = () => env("RACCOON_MAIN_SITE_URL", "https://xiaohuanxiong.com")
 const authBase = () => env("RACCOON_AUTH_API_BASE", `${mainOrigin()}/api/web/auth/v1`)
 
+// ── device binding ─────────────────────────────────────────────────────────
+// A web session starts out `session_without_bound_device` (trusted=false,
+// needs_bind=true). The browser binds it to the machine right after sign-in;
+// until it is bound, model calls from it are the "abnormal call" shape. The
+// bind is a ONE-SHOT contract: upstream assigns its own device record on the
+// first call, and calling it again with a derived id answers
+// `device_session_mismatch`, after which bind and heartbeat both stay 400 for
+// good — a permanent account lock (Coding2API activity.session_needs_bind).
+// Hence `deviceBound` is persisted and never re-attempted.
+const EP_USER_INFO = "/api/web/auth/v1/user_info"
+const EP_BIND_DEVICE = "/api/web/auth/v1/devices_current_bind"
+// how long a non-bound account waits before the session state is read again
+const DEVICE_RECHECK_MS = 30 * 60e3
+// a failed bind waits this long before the next attempt. The guard only
+// exists to stop a tight loop: each attempt re-reads the session state first
+// and never binds one upstream already reports as bound.
+const DEVICE_RETRY_MS = 30 * 60e3
+
+// `trusted_device` out of a user_info reply; null when it carries none
+function trustedDeviceOf(payload) {
+  const d = payload?.data ?? payload
+  const td = d?.trusted_device
+  return td && typeof td === "object" ? td : null
+}
+
+// the bind body — every field and enum is an upstream contract (Coding2API
+// bind_device_body, reverse-engineered from the vendor's own param errors):
+// client_device_id_source wants the SOURCE enum "web", not a device id, and
+// push_permission only accepts "denied".
+function bindBody(deviceId) {
+  return {
+    application: "web",
+    client_device_id: deviceId,
+    client_device_id_source: "web",
+    client_platform: "web",
+    client_version: clientVersion(),
+    device_name: "MacBook Pro",
+    os: "macOS",
+    os_version: "15.5",
+    push_permission: "denied",
+  }
+}
+
+// ── the client identity the gateway fingerprints ───────────────────────────
+// The vendor binds a session to ONE device and then judges every model call by
+// whether it declares that device. A chat request that carries no device
+// headers reads upstream as "a bound account + a stranger session calling the
+// model" — exactly the shape 200108/200109 risk control exists to catch
+// (Coding2API's raccoon channel, measured upstream 2026-11-23: filling the
+// headers in restored a restricted account to HTTP 200). Node's fetch default
+// User-Agent ("node") is the other half of the "non-official client" tell.
+
+// the official LLM child process' User-Agent (openai SDK shape)
+const OFFICIAL_UA = "AsyncOpenAI/Python 2.8.0"
+
+// the web client identity. Chat, the point endpoints and (later) the device
+// heartbeat MUST all send the SAME values: two different sets make upstream
+// see two devices, which voids the binding on its own. Both fields are
+// overridable so an account whose session was minted for the desktop client
+// can be switched back without a code change (RACCOON_CLIENT_PLATFORM /
+// RACCOON_CLIENT_VERSION).
+//
+// The version is a Chrome release number: Coding2API sends the same string in
+// the browser UA ("Chrome/<ver>") and in the bind body's client_version, so
+// one constant covers all three slots.
+const WEB_CLIENT = { platform: "web", version: "156.0.0.0", language: "zh" }
+const clientPlatform = () => env("RACCOON_CLIENT_PLATFORM", WEB_CLIENT.platform)
+const clientVersion = () => env("RACCOON_CLIENT_VERSION", WEB_CLIENT.version)
+
+// ── account-level risk control (200108 / 200109) ───────────────────────────
+// Both answer HTTP 429 with `"type":"rate_limit_error"`, but they are NOT
+// rate limits: the whole account is flagged, and lowering concurrency, backing
+// off, switching models or changing IPs all fail — every retry counts as one
+// more "abnormal call" and extends the ban (Coding2API measured a 200109
+// account that re-hit twice after a 30-minute model-level cooldown expired).
+// So a hit parks the account: no upstream traffic until the window passes.
+const RISK_CONTROL_CODES = new Set([200108, 200109])
+// the vendor's two phrasings; matching loosely on "异常调用" would turn any
+// ordinary 400 into an account-wide ban
+const RISK_CONTROL_PHRASES = ["存在异常调用", "检测到异常调用", "非官方客户端"]
+// 200109 says "几小时" with no Retry-After, so the floor is 4h; 200108's bans
+// were all inside 24h (n=36, median 388min), so 12h
+const RISK_CONTROL_COOLDOWN_MS = { 200108: 12 * 3600e3, 200109: 4 * 3600e3 }
+// shared by every plugin instance in the process: a restricted account is
+// restricted no matter which instance asks
+let restrictedUntil = 0
+let restrictedCode = 0
+
+// a body's business code, as the vendor writes it ({"code":200109} or
+// {"error":{"code":"200109"}}); -1 when it carries none
+function businessCode(text) {
+  const m = /"code"\s*:\s*"?(-?\d+)"?/.exec(String(text ?? ""))
+  return m ? Number(m[1]) : -1
+}
+
+// the risk-control code a reply carries, 0 when it carries none. The phrase
+// fallback only applies on the statuses the vendor actually uses for it, so a
+// 5xx page mentioning "非官方客户端" cannot ban a healthy account. `phrases`
+// is off for 2xx bodies whose content is caller data (a completion or a bill
+// list can legitimately contain those words).
+function riskControl(text, status, phrases = true) {
+  const code = businessCode(text)
+  if (RISK_CONTROL_CODES.has(code)) return code
+  if (!phrases) return 0
+  if (status != null && status !== 200 && status !== 403 && status !== 429) return 0
+  return RISK_CONTROL_PHRASES.some((p) => String(text ?? "").includes(p)) ? 200109 : 0
+}
+
+// The park is persisted on the account too (restrictedUntil / restrictedCode):
+// magpie runs the CLI as a fresh process per command, so an in-memory flag
+// would be forgotten between invocations and every command would probe the
+// banned account again — exactly the retry storm that escalates a 429.
+let parkPersister = null
+
+// parkAccount(code, auth) parks the account and, when an auth snapshot is at
+// hand, writes the window back so the next process honours it too
+function parkAccount(code, auth) {
+  restrictedCode = code
+  restrictedUntil = Date.now() + (RISK_CONTROL_COOLDOWN_MS[code] ?? RISK_CONTROL_COOLDOWN_MS[200109])
+  if (parkPersister && auth?.type === "oauth") parkPersister(auth, restrictedUntil, restrictedCode).catch(() => {})
+}
+
+// adopt a park the account already carries (set by an earlier process)
+function adoptPark(a) {
+  if (typeof a?.restrictedUntil === "number" && a.restrictedUntil > Date.now()) {
+    restrictedUntil = a.restrictedUntil
+    restrictedCode = toInt(a.restrictedCode) ?? 200109
+    return true
+  }
+  return false
+}
+
+function riskMessage() {
+  const left = Math.max(1, Math.ceil((restrictedUntil - Date.now()) / 60e3))
+  const span = left >= 60 ? `${Math.ceil(left / 60)} 小时` : `${left} 分钟`
+  return (
+    `小浣熊账号被上游风控限制（${restrictedCode}：检测到异常调用或非官方客户端访问），` +
+    `预计 ${span} 后自动解除。期间不重试——重试会被记成新的异常调用并延长封禁。`
+  )
+}
+
+// ── concurrency gate ───────────────────────────────────────────────────────
+// The vendor answers the sixth simultaneous model call with
+// `429 user_model_rate_limited` (an account×model window that takes a median
+// 25min to clear). Bursts of those are what a long 429 history looks like, and
+// the escalation path to the account-level 200108/200109. Two in flight by
+// default, overridable with RACCOON_MAX_CONCURRENCY.
+const DEFAULT_MAX_CONCURRENCY = 2
+const maxConcurrency = () => {
+  const n = toInt(process.env.RACCOON_MAX_CONCURRENCY)
+  return n != null && n > 0 ? n : DEFAULT_MAX_CONCURRENCY
+}
+
+// a permit is held until the reply has been read to the end (a stream is in
+// flight for as long as it keeps sending), not just until the headers arrive
+function makeGate() {
+  let active = 0
+  const queue = []
+  const drain = () => {
+    while (active < maxConcurrency() && queue.length) {
+      active++
+      queue.shift()()
+    }
+  }
+  return {
+    async acquire() {
+      if (active >= maxConcurrency()) await new Promise((resolve) => queue.push(resolve))
+      else active++
+      let released = false
+      // a caller that never reads (or cancels) the body must not hold the
+      // gate forever: the permit is force-freed after a generous ceiling
+      const guard = setTimeout(() => release(), PERMIT_CEILING_MS)
+      guard.unref?.()
+      const release = () => {
+        if (released) return
+        released = true
+        clearTimeout(guard)
+        active--
+        drain()
+      }
+      return release
+    },
+    reset() {
+      active = 0
+      queue.length = 0
+    },
+  }
+}
+const chatGate = makeGate()
+// ceiling on how long one in-flight call may hold its permit
+const PERMIT_CEILING_MS = 10 * 60e3
+
 // ── small helpers ──────────────────────────────────────────────────────────
 
 const stripBearer = (token) => String(token ?? "").replace(/^Bearer\s+/i, "").trim()
 
+function jwtPayload(token) {
+  try {
+    return JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"))
+  } catch {
+    return null
+  }
+}
+
 // a JWT's end, as magpie keeps it (ms); 0 when it carries no exp
 function jwtEnd(token) {
-  try {
-    const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"))
-    return typeof payload?.exp === "number" ? payload.exp * 1000 : 0
-  } catch {
-    return 0
-  }
+  const payload = jwtPayload(token)
+  return typeof payload?.exp === "number" ? payload.exp * 1000 : 0
+}
+
+// the account uid the device id derives from (the vendor puts it in `sub`)
+function jwtSub(token) {
+  const payload = jwtPayload(token)
+  return String(payload?.sub ?? payload?.uid ?? "").trim()
 }
 
 const toInt = (v) => {
@@ -90,14 +292,10 @@ const toInt = (v) => {
 
 // a JWT's lifetime in ms (exp − iat); 0 when either claim is missing
 function jwtLife(token) {
-  try {
-    const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"))
-    const exp = typeof payload?.exp === "number" ? payload.exp : 0
-    const iat = typeof payload?.iat === "number" ? payload.iat : 0
-    return exp > iat ? (exp - iat) * 1000 : 0
-  } catch {
-    return 0
-  }
+  const payload = jwtPayload(token)
+  const exp = typeof payload?.exp === "number" ? payload.exp : 0
+  const iat = typeof payload?.iat === "number" ? payload.iat : 0
+  return exp > iat ? (exp - iat) * 1000 : 0
 }
 
 // how much of a token's life may still be left before the next use renews it:
@@ -112,8 +310,54 @@ function renewWindow(token) {
 const beijingToday = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
+// A device id derived from the account uid, stable for the life of the
+// account: a random one reads upstream as "same account, a new device every
+// time", which is itself a risk signal (Coding2API credential.derive_device_id).
+// The shape copies the vendor's own (dev<hex>-<uuid>) and stays ≤ 64 chars —
+// devices_current_bind answers 500 on anything longer, and the failed bind
+// leaves the session stuck unbound forever.
+function deriveDeviceId(uid) {
+  const seed = `raccoon-device:${uid || "anonymous"}`
+  const hex = createHash("sha256").update(seed).digest("hex") // 64 hex chars
+  const head = hex.slice(0, 16)
+  const tail = hex.slice(16, 48) // 32 chars → 8-4-4-4-12
+  return (
+    `dev${head}-${tail.slice(0, 8)}-${tail.slice(8, 12)}-${tail.slice(12, 16)}-` +
+    `${tail.slice(16, 20)}-${tail.slice(20, 32)}`
+  )
+}
+
+// the device id to declare for a token: derived from its uid, so every call
+// from this account names the same device without anything being persisted.
+// Used to seed a new account's deviceId; once set it is kept as-is, because a
+// renewal hands back a different token and deriving from THAT would change the
+// device out from under the binding.
+const deviceIdOf = (token) => deriveDeviceId(jwtSub(token))
+
+// one upstream request's headers as the official web client sends them. Chat,
+// the model catalog and the points endpoints all go through this: the device
+// headers must be identical across them, or upstream treats the calls as two
+// devices and the binding is void (Coding2API request_headers / heartbeat_headers).
+function clientHeaders(token, accept = "*/*", deviceId = "") {
+  return {
+    Authorization: `Bearer ${stripBearer(token)}`,
+    Accept: accept,
+    "User-Agent": OFFICIAL_UA,
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "x-client-device-id": deviceId || deviceIdOf(token),
+    "x-client-platform": clientPlatform(),
+    "x-client-version": clientVersion(),
+    "x-raccoon-language": WEB_CLIENT.language,
+    Origin: mainOrigin(),
+    Referer: `${mainOrigin()}/work/home?lang=zh`,
+  }
+}
+
 class SignedOut extends Error {}
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
+// a parked account is not a broken sign-in: the answer is 429 (retry later),
+// not 401 (sign in again)
+const parked = (message) => Object.assign(new Error(message), { parked: true })
 const errorResponse = (status, message) =>
   new Response(JSON.stringify({ error: { message } }), { status, headers: { "content-type": "application/json" } })
 
@@ -124,15 +368,28 @@ async function bodyText(input, init) {
 
 // one GET on the points domain, unwrapping {code, message, data} the way
 // agent2api's request_json does (code != 0 is a failure; data null falls back
-// to the payload itself)
-async function getJSON(url, token, timeoutMs, extraHeaders) {
+// to the payload itself). Every call carries the web client's device headers:
+// the points endpoints are fingerprinted by the same device as the model call.
+async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth = null) {
+  if (Date.now() < restrictedUntil) throw new Error(riskMessage())
   const res = await fetch(url, {
-    headers: { Accept: "application/json", Authorization: `Bearer ${token}`, ...extraHeaders },
+    headers: { ...clientHeaders(token, "application/json", deviceId), ...extraHeaders },
     signal: AbortSignal.timeout(timeoutMs),
   })
+  const text = await res.text().catch(() => "")
   if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
+  // 200108/200109 arrive as 429 + rate_limit_error but ban the account, so
+  // they are checked before the generic !ok branch (a plain 429 stays a 429)
+  const code = riskControl(text, res.status, !res.ok)
+  if (code) {
+    parkAccount(code, auth)
+    throw new Error(riskMessage())
+  }
   if (!res.ok) throw new Error(`小浣熊接口返回 HTTP ${res.status}`)
-  const payload = await res.json().catch(() => null)
+  let payload = null
+  try {
+    payload = JSON.parse(text)
+  } catch {}
   if (!payload || typeof payload !== "object") throw new Error("小浣熊接口返回了无法解析的内容")
   if (typeof payload.code === "number" && payload.code !== 0)
     throw new Error(String(payload.message || `小浣熊接口返回异常 code=${payload.code}`))
@@ -150,7 +407,10 @@ const REFRESH_COOLDOWN_MS = 10 * 60e3
 async function renewToken(refreshToken) {
   if (!refreshToken) throw expired("小浣熊登录态已过期且没有 refreshToken，请重新登录")
   if (Date.now() < refreshCooldownUntil)
-    throw new Error(`小浣熊刷新被限流，冷却中（${Math.ceil((refreshCooldownUntil - Date.now()) / 60e3)} 分钟后重试）`)
+    throw Object.assign(
+      new Error(`小浣熊刷新被限流，冷却中（${Math.ceil((refreshCooldownUntil - Date.now()) / 60e3)} 分钟后重试）`),
+      { rateLimited: true },
+    )
   const res = await fetch(`${authBase()}/refresh`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -159,7 +419,7 @@ async function renewToken(refreshToken) {
   })
   if (res.status === 429) {
     refreshCooldownUntil = Date.now() + REFRESH_COOLDOWN_MS
-    throw new Error("小浣熊刷新被限流（HTTP 429），10 分钟内不再尝试刷新")
+    throw Object.assign(new Error("小浣熊刷新被限流（HTTP 429），10 分钟内不再尝试刷新"), { rateLimited: true })
   }
   const payload = await res.json().catch(() => null)
   if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
@@ -318,6 +578,10 @@ const FALLBACK_MODELS = {
 // ── the plugin ─────────────────────────────────────────────────────────────
 
 export async function RaccoonAuthPlugin({ client } = {}) {
+  // a park must outlive this process: magpie runs each CLI command in a fresh
+  // one, and probing a restricted account again is what extends its ban
+  parkPersister = (a, until, code) =>
+    client.auth.set({ path: { id: ID }, body: { ...a, restrictedUntil: until, restrictedCode: code } })
   // the model catalog's 10-minute cache (agent2api's refresh cadence), per
   // plugin instance so tests and multiple accounts don't share entries
   const CATALOG_TTL_MS = 10 * 60e3
@@ -341,43 +605,173 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     return got
   }
 
+  // one bind attempt. Returns true only on an accepted bind; a failed attempt
+  // is recorded so the next process does not hammer the endpoint (see below).
+  const bindDevice = async (token, deviceId, auth) => {
+    const res = await fetch(`${mainOrigin()}${EP_BIND_DEVICE}`, {
+      method: "POST",
+      headers: { ...clientHeaders(token, "application/json", deviceId), "Content-Type": "application/json" },
+      body: JSON.stringify(bindBody(deviceId)),
+      signal: AbortSignal.timeout(20_000),
+    })
+    const text = await res.text().catch(() => "")
+    if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
+    const code = riskControl(text, res.status, !res.ok)
+    if (code) {
+      parkAccount(code, auth)
+      throw parked(riskMessage())
+    }
+    if (!res.ok) return false
+    let payload = null
+    try {
+      payload = JSON.parse(text)
+    } catch {}
+    return payload?.code == null || payload.code === 0
+  }
+
+  // ensureDevice reads the session's device state and, when the session is
+  // still unbound, binds it exactly once. It never binds a session that is
+  // already bound (or suspicious — such a session rejects every id and only
+  // burns a request): a second bind with a different id is
+  // `device_session_mismatch`, which locks the account for good.
+  const ensureDevice = async (a) => {
+    if (a.deviceBound === true || a.deviceBindState === "suspicious") return a
+    const now = Date.now()
+    if (a.deviceCheckedAt && now - a.deviceCheckedAt < DEVICE_RECHECK_MS) return a
+    const token = stripBearer(a.access)
+    const deviceId = a.deviceId || deviceIdOf(token)
+    let td = null
+    try {
+      const res = await fetch(`${mainOrigin()}${EP_USER_INFO}`, {
+        headers: clientHeaders(token, "application/json", deviceId),
+        signal: AbortSignal.timeout(15_000),
+      })
+      const text = await res.text().catch(() => "")
+      // a 401 here is not a verdict: the chat call that follows renews the
+      // token and retries, and this probe must not short-circuit that
+      if (res.status !== 401) {
+        const code = riskControl(text, res.status, !res.ok)
+        if (code) {
+          parkAccount(code, a)
+          throw parked(riskMessage())
+        }
+      }
+      if (res.ok) {
+        try {
+          td = trustedDeviceOf(JSON.parse(text))
+        } catch {}
+      }
+    } catch (e) {
+      if (e?.parked || e?.signIn) throw e
+      return a // the state is unreadable: leave the session alone rather than guess
+    }
+    const state = String(td?.device_bind_state ?? "")
+    const next = { ...a, deviceId, deviceCheckedAt: now }
+    if (td) next.deviceBindState = state || undefined
+    if (td?.needs_relogin === true || state === "suspicious") {
+      // bound to another device: no id can fix it, only a web re-sign-in
+      next.deviceBindState = "suspicious"
+    } else if (td?.bound === true || state === "bound") {
+      next.deviceBound = true
+    } else if (state === "unbound" || td?.needs_bind === true) {
+      // one attempt per day at most: a failed bind is silent upstream, and
+      // retrying a session that may already be bound is what locks accounts
+      const triedAt = toInt(a.deviceBindAttemptedAt) ?? 0
+      if (now - triedAt > DEVICE_RETRY_MS) {
+        next.deviceBindAttemptedAt = now
+        next.deviceBound = await bindDevice(token, deviceId, next)
+        // the state read above predates the bind: record what it became
+        if (next.deviceBound) next.deviceBindState = "bound"
+      }
+    }
+    await client.auth.set({ path: { id: ID }, body: next })
+    return next
+  }
+
   // fresh is the account with a live access token, renewed once its rolling
-  // window is used up (see LONG_TOKEN_LIFE_MS) and saved back
+  // window is used up (see LONG_TOKEN_LIFE_MS) and saved back. It also pins
+  // the account's deviceId: seeded from the first token's uid, then kept
+  // verbatim — a renewal returns a different token, and re-deriving from that
+  // would silently change the device the account is bound to.
   const fresh = (getAuth) =>
     locked(async () => {
       const a = await getAuth()
       if (a?.type !== "oauth" || !a.access) throw new SignedOut("小浣熊：未登录")
-      if (a.expires && a.expires - Date.now() > renewWindow(a.access)) return a
-      const next = { ...a, ...(await renewOf(a)) }
-      await client.auth.set({ path: { id: ID }, body: next })
-      return next
+      // a park written by an earlier process still stands: do not touch
+      // upstream (not even the refresh endpoint) until it expires
+      if (adoptPark(a)) throw parked(riskMessage())
+      let cur = a
+      if (!cur.deviceId) {
+        cur = { ...cur, deviceId: deviceIdOf(cur.access) }
+        await client.auth.set({ path: { id: ID }, body: cur })
+      }
+      // the session must name a bound device before any model call
+      cur = await ensureDevice(cur)
+      if (cur.expires && cur.expires - Date.now() > renewWindow(cur.access)) return cur
+      // a cooldown written by an earlier process: do not ask again yet
+      const cooledUntil = toInt(cur.refreshCooledUntil) ?? 0
+      if (cooledUntil > Date.now()) return cur
+      // rolling renewal is an optimisation, not a precondition: when the
+      // refresh endpoint is rate-limited, a token that is still valid keeps
+      // serving (the previous behaviour failed the whole call, so a perfectly
+      // usable account read as signed out)
+      try {
+        const next = { ...cur, ...(await renewOf(cur)) }
+        await client.auth.set({ path: { id: ID }, body: next })
+        return next
+      } catch (e) {
+        if (e?.signIn === "expired") throw e
+        // remember the rate limit on the account: magpie spawns a process
+        // per command, so an in-memory cooldown never survives to stop the
+        // next one from hitting the same 429
+        if (e?.rateLimited)
+          await client.auth
+            .set({ path: { id: ID }, body: { ...cur, refreshCooledUntil: Date.now() + REFRESH_COOLDOWN_MS } })
+            .catch(() => {})
+        if (cur.expires && cur.expires - Date.now() > 60_000) return cur
+        throw e
+      }
     })
 
   // ask forwards one chat completion as the client wrote it: the body passes
-  // through untouched (agent2api build_chat_request)
-  const ask = (access, raw, signal) =>
+  // through untouched (agent2api build_chat_request), the headers carry the
+  // device identity the gateway fingerprints (see clientHeaders)
+  const ask = (access, raw, signal, deviceId = "") =>
     fetch(`${llmBase()}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "*/*", Authorization: `Bearer ${access}` },
+      headers: { ...clientHeaders(access, "text/event-stream", deviceId), "Content-Type": "application/json" },
       body: raw,
       signal,
     })
 
   // the vendor's gateway writes its own model name into every reply; each is
   // rewritten to the name the client asked by (agent2api
-  // pipeSseWithModelRewrite)
-  const rewriteModel = (res, model) => {
+  // pipeSseWithModelRewrite). A risk-control code can also arrive as an
+  // in-band error frame under HTTP 200, so every frame is checked for it.
+  const rewriteModel = (res, model, auth, release = () => {}) => {
     const type = res.headers.get("content-type") ?? ""
-    if (!res.body) return res
+    if (!res.body) {
+      release()
+      return res
+    }
     if (!/event-stream/i.test(type)) {
       return res.text().then((text) => {
+        release()
         try {
           const answer = JSON.parse(text)
+          // only an error envelope is judged (see the SSE branch below)
+          if (answer && typeof answer === "object" && (answer.error || typeof answer.code === "number")) {
+            const code = riskControl(text, res.status, false)
+            if (code) parkAccount(code, auth)
+          }
           if (answer && typeof answer === "object" && "model" in answer) answer.model = model
           return new Response(JSON.stringify(answer), { status: res.status, headers: { "content-type": type || "application/json" } })
         } catch {
           return new Response(text, { status: res.status, headers: { "content-type": type } })
         }
+      }, (e) => {
+        release()
+        throw e
       })
     }
     const decoder = new TextDecoder()
@@ -389,9 +783,18 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       if (!data || data === "[DONE]") return text
       try {
         const frame = JSON.parse(data)
-        if (frame && typeof frame === "object" && "model" in frame) {
-          frame.model = model
-          return "data: " + JSON.stringify(frame)
+        if (frame && typeof frame === "object") {
+          // only error envelopes are judged: a content frame may echo the
+          // user's own text, and matching phrases there would ban a healthy
+          // account over something the user typed
+          if (frame.error || typeof frame.code === "number") {
+            const code = riskControl(data, 200, false)
+            if (code) parkAccount(code, auth)
+          }
+          if ("model" in frame) {
+            frame.model = model
+            return "data: " + JSON.stringify(frame)
+          }
         }
       } catch {}
       return text
@@ -410,13 +813,24 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           }
           if (buffered) controller.enqueue(encoder.encode(line(buffered)))
         } catch (e) {
+          release()
           controller.error(e)
           return
         }
         controller.close()
       },
+      cancel() {
+        release()
+      },
     })
-    return new Response(stream, { status: res.status, headers: { "content-type": "text/event-stream" } })
+    // the permit rides with the body: freeing it here would let the next
+    // call overlap a stream that is still in flight
+    const wrapped = stream.pipeThrough(new TransformStream({
+      flush() {
+        release()
+      },
+    }))
+    return new Response(wrapped, { status: res.status, headers: { "content-type": "text/event-stream" } })
   }
 
   // the daily point grant: the desktop client's settings page triggers it
@@ -433,8 +847,11 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     { key: "mobile_login_grant", title: "首次手机端登录奖励", path: "/api/web/mobile/v1/login/points/grant", mobile: true },
   ]
   const ONBOARDING_POINTS = 3000
-  const desktopHeaders = { "X-Client-Platform": "desktop-windows", "X-Client-Version": "v1.0.0" }
-  const mobileHeaders = { "X-Client-Platform": "app-android", "X-Client-Version": "v1.0.3" }
+  // lowercase on purpose: clientHeaders already sets x-client-platform /
+  // x-client-version, and a differently-cased twin is a DIFFERENT header on
+  // the wire (Bun sends both as "web, desktop-windows"), not an override
+  const desktopHeaders = { "x-client-platform": "desktop-windows", "x-client-version": "v1.0.0" }
+  const mobileHeaders = { "x-client-platform": "app-android", "x-client-version": "v1.0.3" }
 
   const claimOnboarding = async (a) => {
     const token = stripBearer(a.access)
@@ -448,7 +865,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
         // {granted, popup?} directly
         const data = await getJSON(`${mainOrigin()}${task.path}`, token, 20_000, {
           ...(task.mobile ? mobileHeaders : desktopHeaders),
-        })
+        }, a.deviceId, a)
         const granted = data?.granted === true
         const popupPoints = toInt(data?.popup?.points)
         ledger[task.key] = Date.now()
@@ -471,11 +888,10 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     const token = stripBearer(a.access)
     let triggerError = null
     try {
-      await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, {
-        "X-Client-Platform": "desktop-windows",
-        "X-Client-Version": "v1.0.0",
-        "X-Raccoon-Language": "zh",
-      })
+      // the web session's own identity: the desktop-windows headers that used
+      // to ride here made one web JWT claim to be a desktop client, which is
+      // itself the "abnormal call" shape the gateway flags
+      await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, undefined, a.deviceId, a)
     } catch (e) {
       if (e?.signIn === "expired") throw e
       triggerError = e?.message ?? String(e)
@@ -483,7 +899,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     let bills = null
     let billsError = null
     try {
-      bills = await getJSON(`${mainOrigin()}/api/web/points/v1/bills?paging.limit=20&paging.offset=0`, token, 25_000)
+      bills = await getJSON(`${mainOrigin()}/api/web/points/v1/bills?paging.limit=20&paging.offset=0`, token, 25_000, undefined, a.deviceId, a)
     } catch (e) {
       if (e?.signIn === "expired") throw e
       billsError = e?.message ?? String(e)
@@ -623,36 +1039,60 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             } catch {
               return errorResponse(400, "a request that isn't JSON")
             }
+            // a parked account sends nothing upstream — not even a renewal:
+            // every retry while restricted is logged as one more abnormal call
+            if (Date.now() < restrictedUntil) return errorResponse(429, riskMessage())
             let cred
             try {
               cred = await fresh(getAuth)
             } catch (e) {
-              return errorResponse(e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502, String(e?.message ?? e))
+              const status = e?.parked ? 429 : e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502
+              return errorResponse(status, String(e?.message ?? e))
             }
+            // at most RACCOON_MAX_CONCURRENCY calls are in flight per process
+            const release = await chatGate.acquire()
             let res
             try {
-              res = await ask(stripBearer(cred.access), raw, init.signal)
+              res = await ask(stripBearer(cred.access), raw, init.signal, cred.deviceId)
             } catch (e) {
+              release()
               return errorResponse(502, e?.message ?? String(e))
             }
             // a 401 on a time-wise fresh token: renewed once, whatever it
             // was, and asked again (agent2api refresh_access_token's force)
             if (res.status === 401) {
               try {
+                await res.body?.cancel().catch(() => {})
                 cred = await locked(async () => {
                   const cur = await getAuth()
-                  const next = { ...cur, ...(await renewOf(cur)) }
+                  // keep the pinned device: a renewal hands back a different
+                  // token, and the device must not change under the binding
+                  const next = { ...cur, deviceId: cred.deviceId, ...(await renewOf(cur)) }
                   await client.auth.set({ path: { id: ID }, body: next })
                   return next
                 })
-                res = await ask(stripBearer(cred.access), raw, init.signal)
+                res = await ask(stripBearer(cred.access), raw, init.signal, cred.deviceId)
               } catch (e) {
+                release()
                 return errorResponse(e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502, String(e?.message ?? e))
               }
             }
-            if (!res.ok)
-              return errorResponse(res.status, `小浣熊上游返回 ${res.status}: ${(await res.text().catch(() => "")).slice(0, 4096) || "无错误说明"}`)
-            return rewriteModel(res, chat.model)
+            if (!res.ok) {
+              const text = (await res.text().catch(() => "")).slice(0, 4096)
+              release()
+              // 200108/200109 ride in as 429 + rate_limit_error but ban the
+              // account: checked before the generic !ok branch so a plain 429
+              // (user_model_rate_limited) stays an ordinary failure
+              const code = riskControl(text, res.status)
+              if (code) {
+                parkAccount(code, cred)
+                return errorResponse(429, riskMessage())
+              }
+              return errorResponse(res.status, `小浣熊上游返回 ${res.status}: ${text || "无错误说明"}`)
+            }
+            // the permit is handed to the body: it is freed when the stream
+            // is read to the end (or cancelled), not when headers arrive
+            return rewriteModel(res, chat.model, cred, release)
           },
         }
       },
@@ -661,8 +1101,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           const a = await fresh(getAuth)
           const token = stripBearer(a.access)
           const [points, entitlement] = await Promise.all([
-            getJSON(`${mainOrigin()}/api/web/points/v1/balance`, token, 20_000),
-            getJSON(`${mainOrigin()}/api/web/auth/v1/entitlement_info`, token, 20_000).catch(() => null),
+            getJSON(`${mainOrigin()}/api/web/points/v1/balance`, token, 20_000, undefined, a.deviceId, a),
+            getJSON(`${mainOrigin()}/api/web/auth/v1/entitlement_info`, token, 20_000, undefined, a.deviceId, a).catch(() => null),
           ])
           const daily = toInt(points?.daily_points)
           const available = toInt(points?.available_points)
@@ -709,8 +1149,9 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           return p.models
         }
         try {
+          if (adoptPark(auth) || Date.now() < restrictedUntil) return p.models
           const res = await fetch(`${llmBase()}/model_catalog`, {
-            headers: { Accept: "application/json", Authorization: `Bearer ${stripBearer(auth.access)}` },
+            headers: clientHeaders(auth.access, "application/json", auth.deviceId),
             signal: AbortSignal.timeout(10_000),
           })
           if (!res.ok) return p.models
@@ -743,6 +1184,9 @@ export const _internal = {
   NAME,
   REFRESH_LEAD,
   FALLBACK_MODELS,
+  OFFICIAL_UA,
+  WEB_CLIENT,
+  RISK_CONTROL_COOLDOWN_MS,
   parseCatalog,
   catalogModel,
   renewToken,
@@ -751,6 +1195,20 @@ export const _internal = {
   exchangeWebCode,
   jwtEnd,
   jwtLife,
+  jwtSub,
+  jwtPayload,
+  deriveDeviceId,
+  deviceIdOf,
+  clientHeaders,
+  businessCode,
+  riskControl,
+  riskMessage,
+  adoptPark,
+  resetChatGate: () => chatGate.reset(),
+  resetRiskControl: () => {
+    restrictedUntil = 0
+    restrictedCode = 0
+  },
   renewWindow,
   stripBearer,
   toInt,

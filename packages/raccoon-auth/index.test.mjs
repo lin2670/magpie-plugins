@@ -43,6 +43,12 @@ afterAll(() => {
 // host process would see it
 beforeEach(async () => {
   fake.state.reset()
+  // the risk-control park is process-wide (an account is restricted no matter
+  // which instance asks), so every test starts with a clean slate
+  _internal.resetRiskControl()
+  // permits ride with response bodies; tests that only check the status never
+  // drain them, so each test starts with a free gate
+  _internal.resetChatGate()
   saved = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, accountId: "Tester", userId: "u1", name: "Tester" }
   plugin = await RaccoonAuthPlugin({ client })
 })
@@ -236,6 +242,405 @@ describe("rolling renewal", () => {
     // no iat/exp to size a roll from: the old five-minute lead
     expect(_internal.renewWindow("not-a-jwt")).toBe(5 * 60_000)
     expect(_internal.jwtLife("not-a-jwt")).toBe(0)
+  })
+})
+
+describe("client identity", () => {
+  // a JWT shaped like the vendor's: `sub` is the account uid
+  const jwtWithSub = (sub) =>
+    `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub, iat: 1, exp: 9999999999 })).toString("base64url")}.x`
+
+  test("a device id is derived from the uid, stably and within 64 chars", () => {
+    const a = _internal.deriveDeviceId("user-123")
+    expect(a).toBe(_internal.deriveDeviceId("user-123"))
+    expect(a).not.toBe(_internal.deriveDeviceId("user-456"))
+    expect(a).toMatch(/^dev[0-9a-f]{16}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+    expect(a.length).toBeLessThanOrEqual(64)
+    // no uid to derive from: a stable placeholder, never a random value
+    expect(_internal.deriveDeviceId("")).toBe(_internal.deriveDeviceId(""))
+  })
+
+  test("the uid comes from the token's sub claim", () => {
+    expect(_internal.jwtSub(jwtWithSub("uid-1"))).toBe("uid-1")
+    expect(_internal.jwtSub("not-a-jwt")).toBe("")
+  })
+
+  test("chat carries the official UA and the full device header family", async () => {
+    const access = jwtWithSub("uid-1")
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: Date.now() + 3600e3, name: "Tester" }
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", stream: true, messages: [] }),
+    })
+    expect(res.status).toBe(200)
+    const h = fake.state.chatHeaders[0]
+    expect(h["user-agent"]).toBe(_internal.OFFICIAL_UA)
+    expect(h["x-client-device-id"]).toBe(_internal.deriveDeviceId("uid-1"))
+    expect(h["x-client-platform"]).toBe("web")
+    expect(h["x-client-version"]).toBeTruthy()
+    expect(h["x-raccoon-language"]).toBe("zh")
+    expect(h["origin"]).toBe(fake.url)
+    expect(h["referer"]).toBe(`${fake.url}/work/home?lang=zh`)
+    expect(h["accept"]).toBe("text/event-stream")
+  })
+
+  test("the points endpoints send the same device identity as chat", async () => {
+    const access = jwtWithSub("uid-1")
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: Date.now() + 3600e3, name: "Tester" }
+    await plugin.auth.checkin(getAuth)
+    const h = fake.state.settingHeaders[0]
+    expect(h["x-client-device-id"]).toBe(_internal.deriveDeviceId("uid-1"))
+    // the web session no longer claims to be a desktop client on setting_info
+    expect(h["x-client-platform"]).toBe("web")
+    expect(h["user-agent"]).toBe(_internal.OFFICIAL_UA)
+  })
+})
+
+describe("risk control", () => {
+  test("200108/200109 are recognised by business code, not by loose wording", () => {
+    expect(_internal.businessCode('{"error":{"code":200109}}')).toBe(200109)
+    expect(_internal.businessCode('{"code":"200108"}')).toBe(200108)
+    expect(_internal.businessCode("no code here")).toBe(-1)
+    expect(_internal.riskControl('{"code":200109}', 429)).toBe(200109)
+    expect(_internal.riskControl('{"code":200108}', 429)).toBe(200108)
+    // the phrases only count on the statuses the vendor uses for them
+    expect(_internal.riskControl("检测到异常调用", 429)).toBe(200109)
+    expect(_internal.riskControl("检测到异常调用", 500)).toBe(0)
+    // ...and only on failed replies: a 2xx body is caller data
+    expect(_internal.riskControl("检测到异常调用", 200)).toBe(200109)
+    expect(_internal.riskControl("检测到异常调用", 200, false)).toBe(0)
+    // an ordinary 429 is not a ban
+    expect(_internal.riskControl('{"error":{"code":"user_model_rate_limited"}}', 429)).toBe(0)
+  })
+
+  test("a completion that merely mentions the wording does not ban the account", async () => {
+    // the model echoing the user's question about this very error message
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/chat/completions"))
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              model: "sn-test-1",
+              choices: [{ message: { role: "assistant", content: "你看到的是「检测到异常调用或非官方客户端访问」这条提示" } }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        )
+      return realFetch(input, init)
+    }
+    try {
+      const loader = await plugin.auth.loader(getAuth)
+      const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-test-1", stream: false, messages: [{ role: "user", content: "这是什么错误" }] }),
+      })
+      expect(res.status).toBe(200)
+      await res.json()
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // not parked: the next call still goes upstream
+    const loader = await plugin.auth.loader(getAuth)
+    const after = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(after.status).toBe(200)
+  })
+
+  test("a 200109 parks the account: the next request never reaches upstream", async () => {
+    fake.state.riskCode = 200109
+    const loader = await plugin.auth.loader(getAuth)
+    const first = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(first.status).toBe(429)
+    const body = await first.json()
+    expect(body.error.message).toContain("200109")
+    expect(body.error.message).toContain("不重试")
+    expect(fake.state.requestCount).toBe(1)
+
+    // still parked: no second upstream call, even though the fake recovered
+    fake.state.riskCode = 0
+    const second = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(second.status).toBe(429)
+    expect(fake.state.requestCount).toBe(1)
+  })
+
+  test("the points endpoints are parked too", async () => {
+    fake.state.riskCode = 200109
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.error).toContain("200109")
+    expect(usage.signIn).toBe("kept")
+  })
+
+  test("an in-band 200109 error frame parks the account too", async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/chat/completions")) {
+        const frame = JSON.stringify({ error: { code: 200109, message: "检测到异常调用或非官方客户端访问" } })
+        return Promise.resolve(
+          new Response(`data: ${frame}\n\n`, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        )
+      }
+      return realFetch(input, init)
+    }
+    try {
+      const loader = await plugin.auth.loader(getAuth)
+      const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-test-1", stream: true, messages: [] }),
+      })
+      await res.text() // drain the stream so the frame is inspected
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // the account is parked: the next call never reaches upstream
+    const before = fake.state.requestCount
+    const loader = await plugin.auth.loader(getAuth)
+    const after = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(after.status).toBe(429)
+    expect(fake.state.requestCount).toBe(before)
+  })
+
+  test("a park is written to the account and a fresh process honours it", async () => {
+    fake.state.riskCode = 200109
+    const loader = await plugin.auth.loader(getAuth)
+    const first = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(first.status).toBe(429)
+    // the window is on the account, not just in this process's memory
+    expect(saved.restrictedUntil).toBeGreaterThan(Date.now())
+    expect(saved.restrictedCode).toBe(200109)
+
+    // a new process: memory reset, the account still carries the park
+    _internal.resetRiskControl()
+    const before = fake.state.requestCount
+    const next = await RaccoonAuthPlugin({ client })
+    const loader2 = await next.auth.loader(getAuth)
+    const second = await loader2.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(second.status).toBe(429)
+    expect(fake.state.requestCount).toBe(before) // nothing left the process
+  })
+
+  test("an ordinary 429 is not parked", async () => {
+    fake.state.riskCode = 0
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/chat/completions"))
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "user_model_rate_limited" } }), {
+            status: 429,
+            headers: { "content-type": "application/json" },
+          }),
+        )
+      return realFetch(input, init)
+    }
+    try {
+      const loader = await plugin.auth.loader(getAuth)
+      const first = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+      })
+      expect(first.status).toBe(429)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // not parked: the next call still goes upstream
+    const loader = await plugin.auth.loader(getAuth)
+    const second = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(second.status).toBe(200)
+  })
+})
+
+describe("device binding", () => {
+  const chat = (loader) =>
+    loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+
+  test("an unbound session binds once, with the upstream's contract body", async () => {
+    // a JWT-shaped token: the device id derives from its sub
+    const access = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: "u1", iat: 1, exp: 9999999999 })).toString("base64url")}.x`
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access), name: "Tester" }
+    expect(saved.deviceBound).toBeUndefined()
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await chat(loader)
+    expect(res.status).toBe(200)
+    expect(fake.state.bindCalls).toBe(1)
+    expect(saved.deviceBound).toBe(true)
+    const body = fake.state.bindBodies[0]
+    expect(body.client_device_id).toBe(_internal.deriveDeviceId("u1"))
+    expect(body.client_device_id_source).toBe("web") // the SOURCE enum, not the id
+    expect(body.application).toBe("web")
+    expect(body.client_platform).toBe("web")
+    expect(body.push_permission).toBe("denied")
+    expect(body.client_version).toBeTruthy()
+  })
+
+  test("a bound account never binds again", async () => {
+    fake.state.deviceBindState = "bound"
+    const loader = await plugin.auth.loader(getAuth)
+    await chat(loader)
+    expect(fake.state.bindCalls).toBe(0)
+    expect(saved.deviceBound).toBe(true)
+
+    // a later process (no deviceCheckedAt in memory) still does not bind
+    _internal.resetRiskControl()
+    const next = await RaccoonAuthPlugin({ client })
+    const loader2 = await next.auth.loader(getAuth)
+    await chat(loader2)
+    expect(fake.state.bindCalls).toBe(0)
+  })
+
+  test("a suspicious session is written off instead of bound", async () => {
+    fake.state.deviceBindState = "suspicious"
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await chat(loader)
+    // the call still goes out; the session just cannot be repaired here
+    expect(res.status).toBe(200)
+    expect(fake.state.bindCalls).toBe(0)
+    expect(saved.deviceBindState).toBe("suspicious")
+
+    // and the state is not re-read on the next call
+    const before = fake.state.requestCount
+    await chat(loader)
+    expect(fake.state.requestCount - before).toBe(1) // only the chat itself
+  })
+
+  test("a refused bind is not retried within the day", async () => {
+    fake.state.bindStatus = 500
+    const loader = await plugin.auth.loader(getAuth)
+    await chat(loader)
+    expect(fake.state.bindCalls).toBe(1)
+    expect(saved.deviceBound).toBe(false)
+    expect(saved.deviceBindAttemptedAt).toBeGreaterThan(0)
+
+    // the next call does not try again
+    await chat(loader)
+    expect(fake.state.bindCalls).toBe(1)
+  })
+
+  test("the chat names the same device the bind sent", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    await chat(loader)
+    expect(fake.state.chatHeaders[0]["x-client-device-id"]).toBe(fake.state.bindBodies[0].client_device_id)
+  })
+})
+
+describe("renewal fallback", () => {
+  const jwt = (ageMs, lifeMs) => {
+    const now = Date.now()
+    const iat = Math.floor((now - ageMs) / 1000)
+    const exp = Math.floor((now - ageMs + lifeMs) / 1000)
+    return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ sub: "u1", iat, exp })).toString("base64url")}.x`
+  }
+
+  test("a rate-limited renewal falls back to a token that is still valid", async () => {
+    const day = 86_400_000
+    const access = jwt(20 * day, 30 * day) // past the roll window, 10 days left
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access), name: "Tester" }
+    // the refresh endpoint answers 429
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/auth/v1/refresh")) return Promise.resolve(new Response("{}", { status: 429 }))
+      return realFetch(input, init)
+    }
+    let usage
+    try {
+      usage = await plugin.auth.usage(getAuth)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // the account still works and the cooldown is remembered for the next process
+    expect(usage.error).toBeUndefined()
+    expect(saved.access).toBe(access)
+    expect(saved.refreshCooledUntil).toBeGreaterThan(Date.now())
+  })
+})
+
+describe("concurrency gate", () => {
+  const chatAndDrain = async (loader) => {
+    const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    await res.text()
+    return res
+  }
+
+  test("no more than RACCOON_MAX_CONCURRENCY calls are in flight at once", async () => {
+    fake.state.chatDelayMs = 60
+    const loader = await plugin.auth.loader(getAuth)
+    // six at once; the gate defaults to two
+    await Promise.all(Array.from({ length: 6 }, () => chatAndDrain(loader)))
+    expect(fake.state.maxChatInFlight).toBeLessThanOrEqual(2)
+    expect(fake.state.chatCalls.length).toBe(6)
+  })
+
+  test("the limit follows RACCOON_MAX_CONCURRENCY", async () => {
+    fake.state.chatDelayMs = 60
+    process.env.RACCOON_MAX_CONCURRENCY = "1"
+    try {
+      const loader = await plugin.auth.loader(getAuth)
+      await Promise.all(Array.from({ length: 3 }, () => chatAndDrain(loader)))
+      expect(fake.state.maxChatInFlight).toBe(1)
+    } finally {
+      delete process.env.RACCOON_MAX_CONCURRENCY
+    }
+  })
+
+  test("a failed call frees its permit", async () => {
+    fake.state.riskCode = 0
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/chat/completions")) return Promise.reject(new Error("boom"))
+      return realFetch(input, init)
+    }
+    try {
+      const loader = await plugin.auth.loader(getAuth)
+      const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+      })
+      expect(res.status).toBe(502)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // the gate is still usable: three more calls all go through
+    const loader = await plugin.auth.loader(getAuth)
+    await Promise.all(Array.from({ length: 3 }, () => chatAndDrain(loader)))
+    expect(fake.state.chatCalls.length).toBe(3)
   })
 })
 

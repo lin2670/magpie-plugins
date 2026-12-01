@@ -15,7 +15,25 @@ export function fakeRaccoon() {
     refresh: "refresh-1",
     refreshCalls: 0,
     chatCalls: [],
+    chatHeaders: [],
     settingCalls: 0,
+    settingHeaders: [],
+    // when set (200108 / 200109), every chat answers the vendor's risk-control
+    // 429 instead of a completion
+    riskCode: 0,
+    riskBody: "检测到异常调用或非官方客户端访问，账号已临时限制使用",
+    // every request that reached the server, whatever route it took
+    requestCount: 0,
+    // the session's device state: unbound until devices_current_bind is called
+    // how long a chat request is held open, and how many were ever in
+    // flight at once (the concurrency gate is measured through these)
+    chatDelayMs: 0,
+    chatInFlight: 0,
+    maxChatInFlight: 0,
+    deviceBindState: "unbound",
+    bindCalls: 0,
+    bindBodies: [],
+    bindStatus: 200,
     grantAfterSetting: true,
     grantedToday: false,
     webCode: "web-code-1",
@@ -32,7 +50,19 @@ export function fakeRaccoon() {
       state.refresh = "refresh-1"
       state.refreshCalls = 0
       state.chatCalls = []
+      state.chatHeaders = []
       state.settingCalls = 0
+      state.settingHeaders = []
+      state.riskCode = 0
+      state.requestCount = 0
+      state.chatDelayMs = 0
+      state.chatInFlight = 0
+      state.maxChatInFlight = 0
+      state.deviceBindState = "unbound"
+      state.bindCalls = 0
+      state.bindBodies = []
+      state.bindStatus = 200
+      state.riskBody = "检测到异常调用或非官方客户端访问，账号已临时限制使用"
       state.grantAfterSetting = true
       state.grantedToday = false
       state.webCode = "web-code-1"
@@ -44,6 +74,7 @@ export function fakeRaccoon() {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
+      state.requestCount++
       const url = new URL(req.url)
       const auth = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
 
@@ -81,9 +112,19 @@ export function fakeRaccoon() {
 
       if (auth !== state.access) return json(401, { code: 401, message: "token refused" })
 
+      // account-level risk control hits every authenticated endpoint, not
+      // just chat: the whole account is flagged
+      if (state.riskCode)
+        return json(429, { error: { code: state.riskCode, message: state.riskBody, type: "rate_limit_error" } })
+
       if (url.pathname === "/api/web/llm/v2/chat/completions") {
+        state.chatInFlight++
+        state.maxChatInFlight = Math.max(state.maxChatInFlight, state.chatInFlight)
+        if (state.chatDelayMs) await new Promise((r) => setTimeout(r, state.chatDelayMs))
+        state.chatInFlight--
         const body = await req.json().catch(() => ({}))
         state.chatCalls.push({ auth, body })
+        state.chatHeaders.push(Object.fromEntries(req.headers))
         if (body.stream === false)
           return json(200, { id: "c1", model: "internal-1", choices: [{ index: 0, message: { role: "assistant", content: "你好" }, finish_reason: "stop" }] })
         return new Response(
@@ -101,6 +142,7 @@ export function fakeRaccoon() {
 
       if (url.pathname === "/api/web/office/v3/setting_info") {
         state.settingCalls++
+        state.settingHeaders.push(Object.fromEntries(req.headers))
         if (state.grantAfterSetting) state.grantedToday = true
         return json(200, { code: 0, data: { point_grant_popups: null, point_grant_toast: null } })
       }
@@ -127,6 +169,30 @@ export function fakeRaccoon() {
 
       if (url.pathname === "/api/web/auth/v1/entitlement_info")
         return json(200, { code: 0, data: { office: { pro_enable: true, active_plan: { type: "pro" }, pro_expired_time: "2027-01-01" } } })
+
+      if (url.pathname === "/api/web/auth/v1/user_info")
+        return json(200, {
+          code: 0,
+          data: {
+            name: "chenan",
+            trusted_device: {
+              device_bind_state: state.deviceBindState,
+              bound: state.deviceBindState === "bound",
+              trusted: state.deviceBindState === "bound",
+              needs_bind: state.deviceBindState === "unbound",
+              needs_relogin: state.deviceBindState === "suspicious",
+              device_id: state.deviceBindState === "bound" ? "dev-record-1" : "",
+            },
+          },
+        })
+
+      if (url.pathname === "/api/web/auth/v1/devices_current_bind") {
+        state.bindCalls++
+        state.bindBodies.push(await req.json().catch(() => ({})))
+        if (state.bindStatus >= 400) return json(state.bindStatus, { code: 400, message: "bind refused" })
+        state.deviceBindState = "bound"
+        return json(200, { code: 0, data: { device_id: "dev-record-1" } })
+      }
 
       return json(404, { code: 404, message: "no such route" })
     },
