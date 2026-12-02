@@ -132,7 +132,9 @@ function bindBody(deviceId) {
 const SDK_VERSION = "2.8.0"
 const PYTHON_VERSION = "3.12.13"
 const DESKTOP_CLIENT_NAME = "@raccoon/office-desktop"
-const DESKTOP_CLIENT_VERSION = "v1.1.5"
+// the official client bumps this; agent2api exposes it as an override for the
+// same reason — a mismatch should not need a rebuild
+const DESKTOP_CLIENT_VERSION = env("RACCOON_DESKTOP_VERSION", "v1.1.5")
 const OFFICIAL_UA = `AsyncOpenAI/Python ${SDK_VERSION}`
 
 // the web identity is still what the (one-shot) device bind speaks

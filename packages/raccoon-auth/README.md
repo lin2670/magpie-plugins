@@ -37,6 +37,7 @@ magpie plugin login raccoon     # 选「网页登录」/「从 agent2api 导入�
 | `RACCOON_MAIN_SITE_URL` | `https://xiaohuanxiong.com` |
 | `RACCOON_AUTH_API_BASE` | `{MAIN}/api/web/auth/v1` |
 | `RACCOON_MAX_CONCURRENCY` | `2`（同时在途的模型调用上限） |
+| `RACCOON_DESKTOP_VERSION` | `v1.1.5`（`X-Client-Version`，官方客户端升级后覆盖） |
 | `RACCOON_CLIENT_VERSION` | `156.0.0.0`（仅设备绑定 body 使用） |
 | `AGENT2API_DB` | `~/.agent2api/agent2api.db`（导入源，只读） |
 
