@@ -395,10 +395,15 @@ function jwtPayload(token) {
   }
 }
 
-// IAM-issued tokens cannot be renewed: /refresh only upgrades an old-style
-// token INTO an IAM one, then answers 429/401 for good (agent2api treats such
-// a token as non-renewable: credentials.renewable() requires !iam(accessToken)).
-// The token simply lives out its 30 days; after that only a new sign-in works.
+// IAM-issued tokens cannot be renewed. Measured 2026-12-02: POST
+// /api/web/auth/v1/refresh with an IAM token answers HTTP 200 / code 0 but
+// hands back THE SAME JWT — same jti, same exp — so it extends nothing. (The
+// earlier 429s on this endpoint were the account-wide risk control, not a
+// renewal failure.) agent2api reaches the same conclusion the hard way:
+// credentials.renewable() requires !iam(accessToken). An IAM token therefore
+// lives out its 30 days; after that only a fresh sign-in helps — phone+password
+// via POST /api/iam/v1/auth/login/password/phone, the web authorize page, or the
+// official desktop client's own ~/.box-agent/config/auth.json.
 function isIamToken(token) {
   const payload = jwtPayload(token)
   return typeof payload?.iss === "string" && payload.iss.endsWith("/iam")
@@ -831,8 +836,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       }
       // the session must name a bound device before any model call
       cur = await ensureDevice(cur)
-      // an IAM token has no renewal path at all: calling /refresh on it only
-      // produces 429s (and a cooldown write) every single time
+      // an IAM token has no renewal path: /refresh hands back the same JWT,
+      // so asking again only spends a request
       if (isIamToken(cur.access)) {
         if (cur.expires && cur.expires - Date.now() <= 0) throw expired("小浣熊登录态已过期，请重新登录")
         return cur
@@ -1162,7 +1167,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       refreshLead: REFRESH_LEAD,
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.refresh) return undefined
-        // an IAM token cannot be renewed; asking only burns requests
+        // an IAM token cannot be renewed (/refresh returns it unchanged)
         if (isIamToken(auth.access)) return undefined
         try {
           return await locked(() => renewOf(auth))
