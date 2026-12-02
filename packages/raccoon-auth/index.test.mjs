@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test"
 import { Database } from "bun:sqlite"
-import { rmSync, mkdtempSync } from "node:fs"
+import { rmSync, mkdtempSync, writeFileSync } from "node:fs"
+import { randomBytes, createCipheriv } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RaccoonAuthPlugin, _internal } from "./index.mjs"
@@ -685,6 +686,65 @@ describe("concurrency gate", () => {
     const loader = await plugin.auth.loader(getAuth)
     await Promise.all(Array.from({ length: 3 }, () => chatAndDrain(loader)))
     expect(fake.state.chatCalls.length).toBe(3)
+  })
+})
+
+describe("agent2api import", () => {
+  // agent2api seals its rows as enc1:<base64(nonce||ciphertext+tag)> with a
+  // 32-byte account.key kept next to the database
+  const seal = (obj, key) => {
+    const nonce = randomBytes(12)
+    const cipher = createCipheriv("aes-256-gcm", key, nonce)
+    const ct = Buffer.concat([cipher.update(JSON.stringify(obj), "utf8"), cipher.final()])
+    return "enc1:" + Buffer.concat([nonce, ct, cipher.getAuthTag()]).toString("base64")
+  }
+
+  test("encrypted rows of both shapes become importable accounts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "a2a-import-"))
+    const key = randomBytes(32)
+    writeFileSync(join(dir, "account.key"), key)
+    const dbPath = join(dir, "agent2api.db")
+    const db = new Database(dbPath)
+    db.run("CREATE TABLE accounts (id TEXT PRIMARY KEY, provider TEXT, enabled INTEGER, data TEXT)")
+    // newer shape: the token nests under pluginSecret, the profile under pluginPublic
+    db.run("INSERT INTO accounts VALUES (?, ?, 1, ?)", [
+      "raccoon-account-1",
+      "raccoon",
+      seal({
+        id: "raccoon-account-1",
+        pluginPublic: { name: "RaccoonAndrew", userId: "7839058", expiresAt: 1798807833000 },
+        pluginSecret: { accessToken: "Bearer " + "test-token-1", expiresAt: 1798807833000 },
+      }, key),
+    ])
+    // older shape: plaintext, token at the top
+    db.run("INSERT INTO accounts VALUES (?, ?, 1, ?)", [
+      "user-1",
+      "raccoon",
+      JSON.stringify({ id: "user-1", name: "Old", userId: "u9", accessToken: "test-token-2", expiresAt: 123456 }),
+    ])
+    // an unreadable row must not hide the good ones
+    db.run("INSERT INTO accounts VALUES (?, ?, 1, ?)", ["broken", "raccoon", "enc1:not-base64"])
+    db.close()
+
+    const prevDb = process.env.AGENT2API_DB
+    const prevKey = process.env.AGENT2API_KEY
+    process.env.AGENT2API_DB = dbPath
+    delete process.env.AGENT2API_KEY
+    try {
+      const list = await _internal.agent2apiAccounts("raccoon")
+      expect(list.length).toBe(2)
+      const andrew = list.find((a) => a.name === "RaccoonAndrew")
+      expect(andrew.accessToken).toBe("test-token-1") // the Bearer prefix is stripped
+      expect(andrew.userId).toBe("7839058")
+      expect(andrew.expiresAt).toBe(1798807833000)
+      expect(list.find((a) => a.name === "Old").accessToken).toBe("test-token-2")
+    } finally {
+      if (prevDb === undefined) delete process.env.AGENT2API_DB
+      else process.env.AGENT2API_DB = prevDb
+      if (prevKey === undefined) delete process.env.AGENT2API_KEY
+      else process.env.AGENT2API_KEY = prevKey
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

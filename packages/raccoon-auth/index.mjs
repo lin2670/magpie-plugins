@@ -6,13 +6,48 @@
 // credits). Every request shape is ported from aimod-cc/agent2api (MIT),
 // providers/raccoon, rewritten for magpie's plugin API.
 
-import { createHash, randomUUID } from "node:crypto"
+import { createDecipheriv, createHash, randomUUID } from "node:crypto"
 import os from "node:os"
 
 // agent2apiAccounts reads the accounts agent2api (aimod-cc) keeps on this
 // machine, to import a sign-in from it: nothing is written there. Returns
 // null off the Bun host (no import to offer), [] when agent2api has no data,
-// else the enabled rows that carry an accessToken.
+// else the enabled rows that carry a usable access token.
+//
+// Rows are sealed as `enc1:<base64(nonce||ciphertext+tag)>` (AES-256-GCM) with
+// a 32-byte key kept OUTSIDE the database in `account.key` (agent2api
+// core/crypto.rs, SecretScope::Accounts). Two record shapes coexist: older rows
+// carry accessToken/refreshToken at the top, newer ones nest the token under
+// pluginSecret and the profile under pluginPublic.
+function decryptAgent2apiRow(data, key) {
+  const text = String(data ?? "")
+  if (!text.startsWith("enc1:")) return JSON.parse(text)
+  if (!key) throw new Error("agent2api account.key is missing")
+  const blob = Buffer.from(text.slice(5), "base64")
+  const decipher = createDecipheriv("aes-256-gcm", key, blob.subarray(0, 12))
+  decipher.setAuthTag(blob.subarray(blob.length - 16))
+  const plain = Buffer.concat([decipher.update(blob.subarray(12, blob.length - 16)), decipher.final()])
+  return JSON.parse(plain.toString("utf8"))
+}
+
+// one decrypted record → the shape the import method consumes
+function agent2apiCredential(record) {
+  const secret = record?.pluginSecret && typeof record.pluginSecret === "object" ? record.pluginSecret : {}
+  const pub = record?.pluginPublic && typeof record.pluginPublic === "object" ? record.pluginPublic : {}
+  const access = stripBearer(secret.accessToken ?? record?.accessToken ?? "")
+  if (!access) return null
+  const name = String(pub.name ?? secret.name ?? record?.name ?? "").trim()
+  const userId = String(pub.userId ?? secret.userId ?? record?.userId ?? record?.uid ?? "").trim()
+  return {
+    id: String(record?.id ?? userId),
+    name,
+    userId,
+    accessToken: access,
+    refreshToken: String(secret.refreshToken ?? record?.refreshToken ?? "").trim(),
+    expiresAt: toInt(pub.expiresAt) ?? toInt(secret.expiresAt) ?? toInt(record?.expiresAt) ?? jwtEnd(access),
+  }
+}
+
 async function agent2apiAccounts(providerId) {
   let Database
   try {
@@ -20,16 +55,29 @@ async function agent2apiAccounts(providerId) {
   } catch {
     return null // not on the Bun host: no import to offer
   }
-  const os = await import("node:os")
   const path = await import("node:path")
   const fs = await import("node:fs")
   const dbPath = process.env.AGENT2API_DB || path.join(os.homedir(), ".agent2api", "agent2api.db")
   if (!fs.existsSync(dbPath)) return []
+  const keyPath = process.env.AGENT2API_KEY || path.join(path.dirname(dbPath), "account.key")
+  let key = null
+  try {
+    key = fs.readFileSync(keyPath)
+  } catch {}
   let db
   try {
     db = new Database(dbPath, { readonly: true })
     const rows = db.query("SELECT data FROM accounts WHERE provider = ? AND enabled = 1").all(providerId)
-    return rows.map((r) => JSON.parse(r.data)).filter((a) => a?.accessToken)
+    const out = []
+    for (const row of rows) {
+      try {
+        const credential = agent2apiCredential(decryptAgent2apiRow(row.data, key))
+        if (credential) out.push(credential)
+      } catch {
+        // one unreadable row must not hide the readable ones
+      }
+    }
+    return out
   } catch {
     return []
   } finally {
