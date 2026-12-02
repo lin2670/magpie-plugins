@@ -265,37 +265,65 @@ describe("client identity", () => {
     expect(_internal.jwtSub("not-a-jwt")).toBe("")
   })
 
-  test("chat carries the official UA and the full device header family", async () => {
+  test("chat carries the desktop client identity, not a browser one", async () => {
     const access = jwtWithSub("uid-1")
     fake.state.access = access
     saved = { type: "oauth", access, refresh: "refresh-1", expires: Date.now() + 3600e3, name: "Tester" }
     const loader = await plugin.auth.loader(getAuth)
     const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
       method: "POST",
-      body: JSON.stringify({ model: "sn-test-1", stream: true, messages: [] }),
+      body: JSON.stringify({ model: "sn-test-1", stream: true, messages: [{ role: "user", content: "hi" }] }),
     })
     expect(res.status).toBe(200)
     const h = fake.state.chatHeaders[0]
     expect(h["user-agent"]).toBe(_internal.OFFICIAL_UA)
-    expect(h["x-client-device-id"]).toBe(_internal.deriveDeviceId("uid-1"))
-    expect(h["x-client-platform"]).toBe("web")
-    expect(h["x-client-version"]).toBeTruthy()
-    expect(h["x-raccoon-language"]).toBe("zh")
-    expect(h["origin"]).toBe(fake.url)
-    expect(h["referer"]).toBe(`${fake.url}/work/home?lang=zh`)
-    expect(h["accept"]).toBe("text/event-stream")
+    // the two fields the gateway judges "official client" by
+    expect(h["x-client-channel"]).toBe("official")
+    expect(h["x-client-name"]).toBe("@raccoon/office-desktop")
+    expect(h["x-client-version"]).toBe("v1.1.5")
+    expect(h["x-client-platform"]).toMatch(/^desktop-/)
+    expect(h["x-stainless-lang"]).toBe("python")
+    expect(h["x-stainless-runtime"]).toBe("CPython")
+    // the per-conversation ids the official client always sends
+    expect(h["x-raccoon-session-id"]).toMatch(/^[0-9a-f-]{36}$/)
+    expect(h["x-raccoon-turn-id"]).toMatch(/^[0-9a-f-]{36}$/)
+    // the web-only identity is gone
+    expect(h["x-client-device-id"]).toBeUndefined()
+    expect(h["origin"]).toBeUndefined()
+    expect(h["referer"]).toBeUndefined()
   })
 
-  test("the points endpoints send the same device identity as chat", async () => {
+  test("one conversation keeps its session id, turns differ", async () => {
+    const access = jwtWithSub("uid-1")
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: Date.now() + 3600e3, name: "Tester" }
+    const loader = await plugin.auth.loader(getAuth)
+    const send = async (content) => {
+      const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+        method: "POST",
+        body: JSON.stringify({ model: "sn-test-1", messages: [{ role: "user", content }] }),
+      })
+      await res.text() // the concurrency permit rides with the body
+    }
+    await send("same question")
+    await send("same question")
+    await send("different question")
+    const [a, b, c] = fake.state.chatHeaders
+    expect(a["x-raccoon-session-id"]).toBe(b["x-raccoon-session-id"])
+    expect(a["x-raccoon-turn-id"]).not.toBe(b["x-raccoon-turn-id"])
+    expect(a["x-raccoon-session-id"]).not.toBe(c["x-raccoon-session-id"])
+  })
+
+  test("the points endpoints use the office identity", async () => {
     const access = jwtWithSub("uid-1")
     fake.state.access = access
     saved = { type: "oauth", access, refresh: "refresh-1", expires: Date.now() + 3600e3, name: "Tester" }
     await plugin.auth.checkin(getAuth)
     const h = fake.state.settingHeaders[0]
-    expect(h["x-client-device-id"]).toBe(_internal.deriveDeviceId("uid-1"))
-    // the web session no longer claims to be a desktop client on setting_info
-    expect(h["x-client-platform"]).toBe("web")
+    expect(h["x-client-name"]).toBe("@raccoon/office-desktop")
+    expect(h["x-client-channel"]).toBe("official")
     expect(h["user-agent"]).toBe(_internal.OFFICIAL_UA)
+    expect(h["x-client-device-id"]).toBeUndefined()
   })
 })
 
@@ -548,11 +576,6 @@ describe("device binding", () => {
     expect(fake.state.bindCalls).toBe(1)
   })
 
-  test("the chat names the same device the bind sent", async () => {
-    const loader = await plugin.auth.loader(getAuth)
-    await chat(loader)
-    expect(fake.state.chatHeaders[0]["x-client-device-id"]).toBe(fake.state.bindBodies[0].client_device_id)
-  })
 })
 
 describe("renewal fallback", () => {
@@ -662,6 +685,59 @@ describe("concurrency gate", () => {
     const loader = await plugin.auth.loader(getAuth)
     await Promise.all(Array.from({ length: 3 }, () => chatAndDrain(loader)))
     expect(fake.state.chatCalls.length).toBe(3)
+  })
+})
+
+describe("IAM tokens", () => {
+  const iamJwt = (ageMs, lifeMs) => {
+    const now = Date.now()
+    const iat = Math.floor((now - ageMs) / 1000)
+    const exp = Math.floor((now - ageMs + lifeMs) / 1000)
+    const payload = { iss: "xiaohuanxiong.com/iam", sub: "u1", iat, exp }
+    return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.x`
+  }
+
+  test("isIamToken reads the issuer", () => {
+    expect(_internal.isIamToken(iamJwt(0, 30 * 86_400_000))).toBe(true)
+    expect(_internal.isIamToken("eyJhbGciOiJub25lIn0.eyJpc3MiOiJ4aWFvaHVhbnhpb25nLmNvbSJ9.x")).toBe(false)
+    expect(_internal.isIamToken("not-a-jwt")).toBe(false)
+  })
+
+  test("an IAM token is never refreshed, even past the rolling window", async () => {
+    const day = 86_400_000
+    const access = iamJwt(20 * day, 30 * day) // well past the 1/6 roll point
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access), name: "Tester" }
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.error).toBeUndefined()
+    expect(fake.state.refreshCalls).toBe(0)
+    expect(saved.refreshCooledUntil).toBeUndefined()
+  })
+
+  test("an expired IAM token asks for a sign-in instead of a refresh", async () => {
+    const access = iamJwt(31 * 86_400_000, 30 * 86_400_000)
+    fake.state.access = access
+    saved = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access), name: "Tester" }
+    await expect(plugin.auth.checkin(getAuth)).rejects.toThrow(/过期|重新登录/)
+    expect(fake.state.refreshCalls).toBe(0)
+  })
+})
+
+describe("catalog under a park", () => {
+  test("the model list keeps every model while the account is parked", async () => {
+    // fill the cache with one successful catalog read
+    const p1 = { models: { ..._internal.FALLBACK_MODELS } }
+    await plugin.provider.models(p1, { auth: saved })
+    expect(Object.keys(p1.models)).toContain("sn-test-2")
+
+    // park the account, then expire the catalog TTL
+    await new Promise((r) => setTimeout(r, 0))
+    _internal.parkForTest(200109)
+    // a fresh plugin instance starts with no cache; park must not hide models
+    const fresh = await RaccoonAuthPlugin({ client })
+    const p2 = { models: { ..._internal.FALLBACK_MODELS } }
+    const list = await fresh.provider.models(p2, { auth: saved })
+    expect(Object.keys(list)).toContain("sn-test-2")
   })
 })
 

@@ -7,6 +7,7 @@
 // providers/raccoon, rewritten for magpie's plugin API.
 
 import { createHash, randomUUID } from "node:crypto"
+import os from "node:os"
 
 // agent2apiAccounts reads the accounts agent2api (aimod-cc) keeps on this
 // machine, to import a sign-in from it: nothing is written there. Returns
@@ -113,30 +114,101 @@ function bindBody(deviceId) {
 }
 
 // ── the client identity the gateway fingerprints ───────────────────────────
-// The vendor binds a session to ONE device and then judges every model call by
-// whether it declares that device. A chat request that carries no device
-// headers reads upstream as "a bound account + a stranger session calling the
-// model" — exactly the shape 200108/200109 risk control exists to catch
-// (Coding2API's raccoon channel, measured upstream 2026-11-23: filling the
-// headers in restored a restricted account to HTTP 200). Node's fetch default
-// User-Agent ("node") is the other half of the "non-official client" tell.
-
-// the official LLM child process' User-Agent (openai SDK shape)
-const OFFICIAL_UA = "AsyncOpenAI/Python 2.8.0"
-
-// the web client identity. Chat, the point endpoints and (later) the device
-// heartbeat MUST all send the SAME values: two different sets make upstream
-// see two devices, which voids the binding on its own. Both fields are
-// overridable so an account whose session was minted for the desktop client
-// can be switched back without a code change (RACCOON_CLIENT_PLATFORM /
-// RACCOON_CLIENT_VERSION).
+// The token this plugin holds is minted by the DESKTOP sign-in (the authorize
+// page is opened with login_source=desktop and appname=办公小浣熊客户端) and is
+// IAM-issued (`iss` ends in /iam). Requests therefore have to present the
+// desktop client, not a browser: the web identity tried before (a Chrome
+// version, x-client-device-id, Origin/Referer) is self-contradictory on a
+// desktop-minted session, and 200109 "非官方客户端" kept firing.
 //
-// The version is a Chrome release number: Coding2API sends the same string in
-// the browser UA ("Chrome/<ver>") and in the bind body's client_version, so
-// one constant covers all three slots.
+// Every value below is ported from agent2api's provider crate
+// (ProvidersPlugin/Agent2Providers, providers/raccoon/client_identity.rs and
+// conversation.rs), which reverse-engineered them from the official
+// 办公小浣熊客户端 v1.1.5. Two headers matter most:
+//   * X-Client-Channel: official — declares the caller an official client
+//   * X-RACCOON-Session-ID / X-RACCOON-Turn-ID — the per-conversation ids the
+//     official desktop client sends on every completion; without them the call
+//     looks like a bare API script no matter what else is set.
+const SDK_VERSION = "2.8.0"
+const PYTHON_VERSION = "3.12.13"
+const DESKTOP_CLIENT_NAME = "@raccoon/office-desktop"
+const DESKTOP_CLIENT_VERSION = "v1.1.5"
+const OFFICIAL_UA = `AsyncOpenAI/Python ${SDK_VERSION}`
+
+// the web identity is still what the (one-shot) device bind speaks
 const WEB_CLIENT = { platform: "web", version: "156.0.0.0", language: "zh" }
-const clientPlatform = () => env("RACCOON_CLIENT_PLATFORM", WEB_CLIENT.platform)
 const clientVersion = () => env("RACCOON_CLIENT_VERSION", WEB_CLIENT.version)
+
+const osName = () =>
+  process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux"
+const archName = () =>
+  ({ x64: "x64", ia32: "x86", arm64: "arm64", arm: "arm" })[process.arch] ?? "unknown"
+// Python's platform.machine() returns AMD64 on Windows x64, and the SDK
+// reports Windows as "other:amd64"
+const stainlessOs = () =>
+  ({ win32: "Windows", darwin: "MacOS", linux: "Linux" })[process.platform] ?? "Unknown"
+const stainlessArch = () =>
+  process.platform === "win32" && process.arch === "x64" ? "other:amd64" : archName()
+const osVersion = () => os.release()
+
+// the conversation ids: a UUID per conversation (stable while it is active)
+// and a fresh UUID per turn, exactly how the desktop client numbers them
+const SESSION_TTL_MS = 2 * 3600e3
+const SESSION_CAP = 256
+const sessions = new Map()
+function conversationIds(uid, body) {
+  let firstUser = ""
+  try {
+    const messages = Array.isArray(body?.messages) ? body.messages : []
+    const first = messages.find((m) => m && m.role === "user")
+    if (first) firstUser = JSON.stringify(first)
+  } catch {}
+  const key = `${uid}|${firstUser}`
+  const now = Date.now()
+  let entry = sessions.get(key)
+  if (!entry || now - entry.at > SESSION_TTL_MS) {
+    if (sessions.size >= SESSION_CAP) sessions.delete(sessions.keys().next().value)
+    entry = { id: randomUUID(), at: now }
+  } else entry.at = now
+  sessions.set(key, entry)
+  return { session: entry.id, turn: randomUUID() }
+}
+
+// the desktop client's headers. Chat, the points endpoints and the catalog all
+// go through this, so the fingerprint is one consistent identity.
+function clientHeaders(token, accept = "application/json") {
+  return {
+    Authorization: `Bearer ${stripBearer(token)}`,
+    Accept: accept,
+    "User-Agent": OFFICIAL_UA,
+    "X-Stainless-Lang": "python",
+    "X-Stainless-Package-Version": SDK_VERSION,
+    "X-Stainless-OS": stainlessOs(),
+    "X-Stainless-Arch": stainlessArch(),
+    "X-Stainless-Runtime": "CPython",
+    "X-Stainless-Runtime-Version": PYTHON_VERSION,
+    "X-Stainless-Async": "async:asyncio",
+    "X-Stainless-Retry-Count": "0",
+    "X-Stainless-Read-Timeout": "600.0",
+    "X-Client-Name": DESKTOP_CLIENT_NAME,
+    "X-Client-Platform": `desktop-${osName()}-${archName()}`,
+    "X-Client-Version": DESKTOP_CLIENT_VERSION,
+    "X-Client-Channel": "official",
+    "X-Client-OS-Version": osVersion(),
+  }
+}
+
+// the account endpoints (user_info / bind) use the lighter office identity
+function accountHeaders(token, accept = "application/json") {
+  return {
+    Authorization: `Bearer ${stripBearer(token)}`,
+    Accept: accept,
+    "User-Agent": OFFICIAL_UA,
+    "X-Client-Name": "raccoon-work",
+    "X-Client-Platform": `desktop-${osName()}`,
+    "X-Client-Version": DESKTOP_CLIENT_VERSION,
+  }
+}
 
 // ── account-level risk control (200108 / 200109) ───────────────────────────
 // Both answer HTTP 429 with `"type":"rate_limit_error"`, but they are NOT
@@ -273,6 +345,15 @@ function jwtPayload(token) {
   }
 }
 
+// IAM-issued tokens cannot be renewed: /refresh only upgrades an old-style
+// token INTO an IAM one, then answers 429/401 for good (agent2api treats such
+// a token as non-renewable: credentials.renewable() requires !iam(accessToken)).
+// The token simply lives out its 30 days; after that only a new sign-in works.
+function isIamToken(token) {
+  const payload = jwtPayload(token)
+  return typeof payload?.iss === "string" && payload.iss.endsWith("/iam")
+}
+
 // a JWT's end, as magpie keeps it (ms); 0 when it carries no exp
 function jwtEnd(token) {
   const payload = jwtPayload(token)
@@ -334,25 +415,6 @@ function deriveDeviceId(uid) {
 // device out from under the binding.
 const deviceIdOf = (token) => deriveDeviceId(jwtSub(token))
 
-// one upstream request's headers as the official web client sends them. Chat,
-// the model catalog and the points endpoints all go through this: the device
-// headers must be identical across them, or upstream treats the calls as two
-// devices and the binding is void (Coding2API request_headers / heartbeat_headers).
-function clientHeaders(token, accept = "*/*", deviceId = "") {
-  return {
-    Authorization: `Bearer ${stripBearer(token)}`,
-    Accept: accept,
-    "User-Agent": OFFICIAL_UA,
-    "Accept-Language": "zh-CN,zh;q=0.9",
-    "x-client-device-id": deviceId || deviceIdOf(token),
-    "x-client-platform": clientPlatform(),
-    "x-client-version": clientVersion(),
-    "x-raccoon-language": WEB_CLIENT.language,
-    Origin: mainOrigin(),
-    Referer: `${mainOrigin()}/work/home?lang=zh`,
-  }
-}
-
 class SignedOut extends Error {}
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
 // a parked account is not a broken sign-in: the answer is 429 (retry later),
@@ -373,7 +435,7 @@ async function bodyText(input, init) {
 async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth = null) {
   if (Date.now() < restrictedUntil) throw new Error(riskMessage())
   const res = await fetch(url, {
-    headers: { ...clientHeaders(token, "application/json", deviceId), ...extraHeaders },
+    headers: { ...clientHeaders(token, "application/json"), ...extraHeaders },
     signal: AbortSignal.timeout(timeoutMs),
   })
   const text = await res.text().catch(() => "")
@@ -582,6 +644,18 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   // one, and probing a restricted account again is what extends its ban
   parkPersister = (a, until, code) =>
     client.auth.set({ path: { id: ID }, body: { ...a, restrictedUntil: until, restrictedCode: code } })
+  // a failed catalog fetch keeps what was last known instead of falling back
+  // to the static list (a restricted account still lists every model)
+  const applyCatalog = (models) => {
+    if (catalogCache) {
+      for (const m of catalogCache) {
+        if (!(m.id in models)) models[m.id] = m.config
+        else models[m.id] = { ...models[m.id], ...m.config }
+      }
+    }
+    return models
+  }
+
   // the model catalog's 10-minute cache (agent2api's refresh cadence), per
   // plugin instance so tests and multiple accounts don't share entries
   const CATALOG_TTL_MS = 10 * 60e3
@@ -610,7 +684,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   const bindDevice = async (token, deviceId, auth) => {
     const res = await fetch(`${mainOrigin()}${EP_BIND_DEVICE}`, {
       method: "POST",
-      headers: { ...clientHeaders(token, "application/json", deviceId), "Content-Type": "application/json" },
+      headers: { ...accountHeaders(token, "application/json"), "Content-Type": "application/json" },
       body: JSON.stringify(bindBody(deviceId)),
       signal: AbortSignal.timeout(20_000),
     })
@@ -643,7 +717,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     let td = null
     try {
       const res = await fetch(`${mainOrigin()}${EP_USER_INFO}`, {
-        headers: clientHeaders(token, "application/json", deviceId),
+        headers: accountHeaders(token, "application/json"),
         signal: AbortSignal.timeout(15_000),
       })
       const text = await res.text().catch(() => "")
@@ -707,6 +781,12 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       }
       // the session must name a bound device before any model call
       cur = await ensureDevice(cur)
+      // an IAM token has no renewal path at all: calling /refresh on it only
+      // produces 429s (and a cooldown write) every single time
+      if (isIamToken(cur.access)) {
+        if (cur.expires && cur.expires - Date.now() <= 0) throw expired("小浣熊登录态已过期，请重新登录")
+        return cur
+      }
       if (cur.expires && cur.expires - Date.now() > renewWindow(cur.access)) return cur
       // a cooldown written by an earlier process: do not ask again yet
       const cooledUntil = toInt(cur.refreshCooledUntil) ?? 0
@@ -736,13 +816,25 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   // ask forwards one chat completion as the client wrote it: the body passes
   // through untouched (agent2api build_chat_request), the headers carry the
   // device identity the gateway fingerprints (see clientHeaders)
-  const ask = (access, raw, signal, deviceId = "") =>
-    fetch(`${llmBase()}/chat/completions`, {
+  const ask = (access, raw, signal, uid = "") => {
+    let body = null
+    try {
+      body = JSON.parse(raw)
+    } catch {}
+    const ids = conversationIds(uid, body)
+    return fetch(`${llmBase()}/chat/completions`, {
       method: "POST",
-      headers: { ...clientHeaders(access, "text/event-stream", deviceId), "Content-Type": "application/json" },
+      headers: {
+        ...clientHeaders(access, "application/json"),
+        "Content-Type": "application/json",
+        // the per-conversation ids the official desktop client always sends
+        "X-RACCOON-Session-ID": ids.session,
+        "X-RACCOON-Turn-ID": ids.turn,
+      },
       body: raw,
       signal,
     })
+  }
 
   // the vendor's gateway writes its own model name into every reply; each is
   // rewritten to the name the client asked by (agent2api
@@ -850,8 +942,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   // lowercase on purpose: clientHeaders already sets x-client-platform /
   // x-client-version, and a differently-cased twin is a DIFFERENT header on
   // the wire (Bun sends both as "web, desktop-windows"), not an override
-  const desktopHeaders = { "x-client-platform": "desktop-windows", "x-client-version": "v1.0.0" }
-  const mobileHeaders = { "x-client-platform": "app-android", "x-client-version": "v1.0.3" }
+  const desktopHeaders = { "X-Client-Platform": "desktop-windows", "X-Client-Version": "v1.0.0" }
+  const mobileHeaders = { "X-Client-Platform": "app-android", "X-Client-Version": "v1.0.3" }
 
   const claimOnboarding = async (a) => {
     const token = stripBearer(a.access)
@@ -1020,6 +1112,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       refreshLead: REFRESH_LEAD,
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.refresh) return undefined
+        // an IAM token cannot be renewed; asking only burns requests
+        if (isIamToken(auth.access)) return undefined
         try {
           return await locked(() => renewOf(auth))
         } catch (e) {
@@ -1062,7 +1156,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             const release = await chatGate.acquire()
             let res
             try {
-              res = await ask(stripBearer(cred.access), raw, init.signal, cred.deviceId)
+              res = await ask(stripBearer(cred.access), raw, init.signal, jwtSub(cred.access))
             } catch (e) {
               release()
               return errorResponse(502, e?.message ?? String(e))
@@ -1080,7 +1174,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
                   await client.auth.set({ path: { id: ID }, body: next })
                   return next
                 })
-                res = await ask(stripBearer(cred.access), raw, init.signal, cred.deviceId)
+                res = await ask(stripBearer(cred.access), raw, init.signal, jwtSub(cred.access))
               } catch (e) {
                 release()
                 return errorResponse(e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502, String(e?.message ?? e))
@@ -1158,16 +1252,18 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           return p.models
         }
         try {
-          if (adoptPark(auth) || Date.now() < restrictedUntil) return p.models
+          // NO park check here: the catalog is not a model call (it answers
+          // even while the account is restricted), and shrinking the list to
+          // the static five during a cooldown is how deepseek/glm "disappear"
           const res = await fetch(`${llmBase()}/model_catalog`, {
-            headers: clientHeaders(auth.access, "application/json", auth.deviceId),
+            headers: clientHeaders(auth.access, "application/json"),
             signal: AbortSignal.timeout(10_000),
           })
-          if (!res.ok) return p.models
+          if (!res.ok) return applyCatalog(p.models)
           const payload = await res.json().catch(() => null)
-          if (!payload || (typeof payload.code === "number" && payload.code !== 0)) return p.models
+          if (!payload || (typeof payload.code === "number" && payload.code !== 0)) return applyCatalog(p.models)
           const list = parseCatalog(payload)
-          if (!list.length) return p.models
+          if (!list.length) return applyCatalog(p.models)
           catalogCache = list
           catalogCacheUntil = Date.now() + CATALOG_TTL_MS
           // register new models into the provider's table too, so the gateway
@@ -1180,7 +1276,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           }
           return p.models
         } catch {
-          return p.models
+          return applyCatalog(p.models)
         }
       },
     },
@@ -1214,6 +1310,8 @@ export const _internal = {
   riskMessage,
   adoptPark,
   resetChatGate: () => chatGate.reset(),
+  isIamToken,
+  parkForTest: (code) => parkAccount(code),
   resetRiskControl: () => {
     restrictedUntil = 0
     restrictedCode = 0
