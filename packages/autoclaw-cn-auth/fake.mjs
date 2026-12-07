@@ -28,11 +28,17 @@ const CARD_PATH = "/asset-operation/api/v1/checkin/card"
 const CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
-// the 2.5.x client's card headers: signed, an `X-Request-ID`, `X-Version`
-// 2.5.3, and none of magpie's harness headers (the plugin must look like the
-// desktop app on these paths)
+// the 2.6 client's card headers: signed, an `X-Request-ID` plus an independent
+// `x-trace-id`, the masquerade UA, `X-Version` 2.6.0, and none of magpie's
+// harness headers (the plugin must look like the desktop app on these paths)
+const CARD_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) zwork/2.6.0 Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36`
 const cardRequestOk = (h) =>
-  !h.get("x-harness-type") && !h.get("x-client-type") && Boolean(h.get("x-request-id")) && h.get("x-version") === "2.5.3"
+  !h.get("x-harness-type") &&
+  !h.get("x-client-type") &&
+  Boolean(h.get("x-request-id")) &&
+  UUID_SHAPE.test(h.get("x-trace-id") ?? "") &&
+  h.get("x-version") === "2.6.0" &&
+  h.get("user-agent") === CARD_UA
 
 export function fakeAutoClaw() {
   const state = {
@@ -43,7 +49,6 @@ export function fakeAutoClaw() {
     access: jwt(Math.floor(Date.now() / 1000) + 3600, "20260001", "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"),
     refresh: "refresh-1",
     signinDone: false,
-    inspirationDone: false,
     // a non-auth business failure for one task (0 = healthy): the plugin must
     // report it and still press the other task
     signinError: 0,
@@ -57,11 +62,19 @@ export function fakeAutoClaw() {
     // the wallets payload (null = the default three wallets)
     walletTotal: 12700,
     walletRows: null,
+    // per-call balance sequence (empty = always walletTotal) and an HTTP
+    // status to fail the wallets read with
+    walletSequence: [],
+    walletStatus: 0,
     // task-list answering: normal | empty | error | quota | banned
     taskListMode: "normal",
     // the campaign ledger rows and an HTTP status to fail with
     campaignEntries: [],
     ledgerStatus: 0,
+    // the income (points) ledger sequence: each element is an entries[] read
+    // one per call (empty = campaignEntries); an HTTP status to fail with
+    incomeSequence: [],
+    incomeStatus: 0,
     // the desktop client's 「签到卡」 (2.5.x). Hidden unless a case shows it, so
     // the task-only expectations stay exactly as they were. cardMode picks a
     // canned server behaviour: normal | hidden | error | notEligible |
@@ -77,6 +90,17 @@ export function fakeAutoClaw() {
     cardClaimCode: 0,
     cardReadStatus: 0,
     cardClaimStatus: 0,
+    // the check-in scenarios the later phases stage: the claim's `data.result`
+    // ("" = success), the claim's `items` (null = one non-replayed item), and a
+    // transport-level claim drop (the counter still advances)
+    cardClaimResult: "",
+    cardClaimItems: null,
+    cardClaimDrop: false,
+    // the card read sequence, consumed one per read (a status string or a
+    // `{status, bizDate}` pair); empty = use cardStatus / cardBizDate
+    cardReadSequence: [],
+    // the card's `daily.streak` payload; null = no streak block
+    cardStreak: { days: 1 },
     cardCalls: 0,
     claimCalls: 0,
     claimRequestIds: [],
@@ -96,6 +120,11 @@ export function fakeAutoClaw() {
     taskCalls: [],
     taskListCalls: 0,
     userInfoCalls: [],
+    // the campaign / income ledgers share a pathname, so their call counts are
+    // tracked separately; `ledgerCalls` stays the campaign alias existing
+    // assertions rely on
+    campaignLedgerCalls: 0,
+    incomeLedgerCalls: 0,
     ledgerCalls: 0,
     walletCalls: 0,
     chatCalls: [],
@@ -104,18 +133,23 @@ export function fakeAutoClaw() {
     lastUserInfoHeaders: null,
     lastProxyHeaders: null,
     lastAuthHeader: null,
+    // force an empty 406 from the LLM proxy (the content-policy refusal shape)
+    proxy406Empty: false,
     reset() {
       state.signinDone = false
-      state.inspirationDone = false
       state.signinError = 0
       state.inspirationError = 0
       state.refreshNeedsFallback = false
       state.userInfoCode = 0
       state.walletTotal = 12700
       state.walletRows = null
+      state.walletSequence = []
+      state.walletStatus = 0
       state.taskListMode = "normal"
       state.campaignEntries = []
       state.ledgerStatus = 0
+      state.incomeSequence = []
+      state.incomeStatus = 0
       state.cardVisible = false
       state.cardClaimable = 300
       state.cardStatus = "unclaimed"
@@ -126,6 +160,11 @@ export function fakeAutoClaw() {
       state.cardClaimCode = 0
       state.cardReadStatus = 0
       state.cardClaimStatus = 0
+      state.cardClaimResult = ""
+      state.cardClaimItems = null
+      state.cardClaimDrop = false
+      state.cardReadSequence = []
+      state.cardStreak = { days: 1 }
       state.cardCalls = 0
       state.claimCalls = 0
       state.claimRequestIds = []
@@ -134,6 +173,7 @@ export function fakeAutoClaw() {
       state.creditOnUserInfoPaid = false
       state.chatRefusal = null
       state.proxyStatus = 0
+      state.proxy406Empty = false
       state.sendCodeCalls = []
       state.loginCalls = []
       state.refreshCalls = []
@@ -141,6 +181,8 @@ export function fakeAutoClaw() {
       state.taskCalls = []
       state.taskListCalls = 0
       state.userInfoCalls = []
+      state.campaignLedgerCalls = 0
+      state.incomeLedgerCalls = 0
       state.ledgerCalls = 0
       state.walletCalls = 0
       state.chatCalls = []
@@ -259,20 +301,46 @@ export function fakeAutoClaw() {
         }
 
         if (path === "/agent-assetmgr/api/v2/wallets") {
-          state.walletCalls++
+          const readIndex = state.walletCalls++
+          if (state.walletStatus) return json(state.walletStatus, { code: 500_000, msg: "内部错误" })
           const wallets = state.walletRows ?? [
             { public_wallet_type: "daily", display_name: "赠送积分", balance: 200, display: true, priority: 1 },
             { public_wallet_type: "long_term", display_name: "通用积分", balance: 12500, display: true, priority: 3 },
             { public_wallet_type: "hidden", display_name: "隐藏", balance: 999, display: false, priority: 2 },
           ]
+          // a staged balance sequence wins over the fixed total (the last value
+          // repeats once the sequence is exhausted)
+          const seq = state.walletSequence
+          const total = seq.length ? seq[Math.min(readIndex, seq.length - 1)] : state.walletTotal
           return json(200, {
             code: 0,
             msg: "ok",
-            data: { total_balance: state.walletTotal, wallets },
+            data: { total_balance: total, wallets },
           })
         }
 
         if (path === "/agent-assetmgr/api/v1/ledgers_std") {
+          // the campaign ledger and the income (points) ledger share this
+          // pathname; only the query separates them, so the route must branch
+          // on searchParams (never on pathname alone)
+          const campaign = url.searchParams.get("wallet_scope") === "campaign"
+          const income = url.searchParams.get("flow_direction") === "income"
+          if (income && !campaign) {
+            const readIndex = state.incomeLedgerCalls++
+            if (state.incomeStatus) return json(state.incomeStatus, { code: 500_000, msg: "内部错误" })
+            const seq = state.incomeSequence
+            // an empty sequence reads as "no income rows". Falling back to the
+            // campaign rows would hide a forgotten `incomeSequence`: the credit
+            // check excludes campaign rows, so a missing sequence would look
+            // exactly like "nothing landed" and a staged bug would pass. No
+            // existing caller reads this endpoint, so nothing pre-existing
+            // depends on the fallback.
+            const entries = seq.length ? seq[Math.min(readIndex, seq.length - 1)] : []
+            return json(200, { code: 0, msg: "ok", data: { entries } })
+          }
+          // campaign, or neither filter: keep the original behaviour (never a
+          // 404 — the plugin may omit the scope on some reads)
+          state.campaignLedgerCalls++
           state.ledgerCalls++
           if (state.ledgerStatus) return json(state.ledgerStatus, { code: 500_000, msg: "内部错误" })
           return json(200, { code: 0, msg: "ok", data: { entries: state.campaignEntries } })
@@ -290,14 +358,19 @@ export function fakeAutoClaw() {
           state.taskCalls.push(body)
           const id = body.task_id
           if (id !== "daily_signin" && id !== "daily_inspiration_center") return json(200, { code: 400_001, msg: "参数错误" })
-          // each task has its own idempotent state and its own failure switch
+          // each task has its own idempotent state and its own failure switch;
+          // the plugin only presses daily_signin (the inspiration center is
+          // retired: answered already_completed, never paid)
           const inspiration = id === "daily_inspiration_center"
           const error = inspiration ? state.inspirationError : state.signinError
           if (error) return json(200, { code: error, msg: inspiration ? "灵感中心任务暂不可用" : "签到任务暂不可用" })
-          if (inspiration ? state.inspirationDone : state.signinDone)
+          if (inspiration) {
+            // the zombie task: completed, yet its reward never lands
             return json(200, { code: 0, msg: "ok", data: { already_completed: true, reward_points: 0, success: false, task_id: id } })
-          if (inspiration) state.inspirationDone = true
-          else state.signinDone = true
+          }
+          if (state.signinDone)
+            return json(200, { code: 0, msg: "ok", data: { already_completed: true, reward_points: 0, success: false, task_id: id } })
+          state.signinDone = true
           return json(200, { code: 0, msg: "ok", data: { already_completed: false, reward_points: 200, success: true, task_id: id } })
         }
 
@@ -312,7 +385,8 @@ export function fakeAutoClaw() {
             msg: "ok",
             data: [
               { task_id: "daily_signin", status: state.signinDone ? "completed" : "active", reward_points: 200 },
-              { task_id: "daily_inspiration_center", status: state.inspirationDone ? "completed" : "active", reward_points: 200, client_triggered: true },
+              // the retired task: always completed, its 200 never paid
+              { task_id: "daily_inspiration_center", status: "completed", reward_points: 200, client_triggered: true },
             ],
           })
         }
@@ -322,14 +396,21 @@ export function fakeAutoClaw() {
         // none of magpie's harness headers (the plugin must look like the
         // desktop app on these paths).
         if (path === CARD_PATH) {
-          state.cardCalls++
+          const readIndex = state.cardCalls++
           state.lastCardHeaders = Object.fromEntries(req.headers)
           if (!cardRequestOk(req.headers)) return json(400, { code: 400_001, msg: "请求头不符合客户端" })
           if (state.cardReadStatus) return json(state.cardReadStatus, { code: 500_000, msg: "内部错误" })
           if (state.cardReadCode) return json(200, { code: state.cardReadCode, msg: "读卡失败" })
           if (state.cardMode === "error") return json(500, { code: 500_000, msg: "内部错误" })
           const visible = state.cardMode === "hidden" ? false : state.cardVisible
-          const status = state.cardMode === "processing" ? "processing" : state.cardStatus
+          // a staged read sequence (status string or `{status, bizDate}`) wins
+          // over cardStatus; the last entry repeats once it is exhausted
+          const seq = state.cardReadSequence
+          const seqItem = seq.length ? seq[Math.min(readIndex, seq.length - 1)] : null
+          const seqStatus = typeof seqItem === "string" ? seqItem : seqItem && typeof seqItem === "object" ? seqItem.status : undefined
+          const seqBizDate = seqItem && typeof seqItem === "object" ? seqItem.bizDate : undefined
+          const status = seqStatus ?? (state.cardMode === "processing" ? "processing" : state.cardStatus)
+          const bizDate = seqBizDate ?? (state.cardBizDate || beijingDay())
           const claimed = status === "claimed" ? state.cardDailyAmount : 0
           // a claimed / processing card has nothing left to take
           const claimable = visible && status === "unclaimed" ? state.cardClaimable : 0
@@ -337,12 +418,12 @@ export function fakeAutoClaw() {
             code: 0,
             msg: "ok",
             data: {
-              biz_date: state.cardBizDate || beijingDay(),
+              biz_date: bizDate,
               card_visible: visible,
               claim_status: status,
               total_claimable_amount: claimable,
               claimed_amount: claimed,
-              daily: { amount: state.cardDailyAmount, title: "签到卡", validity_seconds: 86_400, streak: { days: 1 } },
+              daily: { amount: state.cardDailyAmount, title: "签到卡", validity_seconds: 86_400, streak: state.cardStreak },
               events: [],
               claimed_items: claimed ? [{ amount: claimed, status: "success", replayed: false }] : [],
               vip_benefit: { text_type: "upgrade" },
@@ -355,6 +436,9 @@ export function fakeAutoClaw() {
           state.claimCalls++
           const requestId = body?.client_request_id
           state.claimRequestIds.push(requestId)
+          // a transport-level drop: the counter still advanced, but the plugin
+          // gets an unparseable body (never a business verdict)
+          if (state.cardClaimDrop) return new Response("", { status: 200, headers: { "content-type": "application/json" } })
           if (!cardRequestOk(req.headers)) return json(400, { code: 400_001, msg: "请求头不符合客户端" })
           if (typeof requestId !== "string" || !UUID_SHAPE.test(requestId))
             return json(400, { code: 400_001, msg: "client_request_id 缺失或格式错误" })
@@ -366,18 +450,31 @@ export function fakeAutoClaw() {
           if (!state.cardVisible) return json(200, { code: 650_303, msg: "身份不可用" })
           if (state.cardStatus === "claimed") return json(200, { code: 650_304, msg: "今日已领取" })
           if (!(state.cardClaimable > 0)) return json(200, { code: 650_301, msg: "账号暂无领取资格" })
-          // a claim takes the card: the next read reports it as claimed
-          state.cardStatus = "claimed"
-          state.cardClaimable = 0
+          const result = state.cardClaimResult || "success"
+          // a malformed claim body (no `result`): the plugin must reconcile by
+          // reading the card back
+          if (result === "invalid")
+            return json(200, { code: 0, msg: "ok", data: { biz_date: state.cardBizDate || beijingDay(), retryable: false } })
+          const items = state.cardClaimItems ?? [
+            { amount: state.cardDailyAmount, status: "success", replayed: false, reward_source: "checkin_card", title: "签到卡" },
+          ]
+          const claimedAmount = state.cardClaimItems
+            ? items.reduce((sum, item) => sum + (typeof item?.amount === "number" ? item.amount : 0), 0)
+            : state.cardDailyAmount
+          // a full success takes the card: the next read reports it as claimed
+          if (result === "success") {
+            state.cardStatus = "claimed"
+            state.cardClaimable = 0
+          }
           return json(200, {
             code: 0,
             msg: "ok",
             data: {
-              result: "success",
+              result,
               biz_date: state.cardBizDate || beijingDay(),
-              claimed_amount: state.cardDailyAmount,
+              claimed_amount: claimedAmount,
               retryable: false,
-              items: [{ amount: state.cardDailyAmount, status: "success", replayed: false, reward_source: "checkin_card", title: "签到卡" }],
+              items,
               popup_reward_groups: [],
             },
           })
@@ -405,6 +502,8 @@ export function fakeAutoClaw() {
         const auth = req.headers.get("x-authorization") ?? ""
         if (auth !== `Bearer ${state.access}`) return json(401, { message: "unauthorized" })
         if (state.proxyStatus) return json(state.proxyStatus, { message: "unauthorized" })
+        // an empty 406 on demand: the content-policy refusal shape
+        if (state.proxy406Empty) return new Response("", { status: 406 })
         // a 403 that is the account's own state (spent quota / ban)
         if (state.chatRefusal === "quota")
           return json(403, { code: 810_000, message: "GLM-5.3 免费额度已用完，请升级会员后继续使用" })

@@ -142,22 +142,25 @@ const REFRESH_FALLBACK_CODE = 400_002
 const REQUEST_TIMEOUT = 20_000
 const LLM_TIMEOUT = 900_000
 
-// both daily rewards are tasks in the client's generic task system: the
-// 「每日签到」 banner and the inspiration center's entry trigger press the same
-// `task-complete` endpoint (one idempotent state per task per day)
+// the 「每日签到」 banner's task in the client's generic task system (one
+// idempotent state per day). The inspiration center's task
+// (daily_inspiration_center) was retired: the server marks it completed but
+// never pays (see the check-in flow), so it is no longer pressed.
 const DAILY_SIGNIN_TASK_ID = "daily_signin"
-const INSPIRATION_TASK_ID = "daily_inspiration_center"
 const TASK_COMPLETE_PATH = "/autoclaw-proxy/proxy/autoclaw-task-complete"
 const TASK_LIST_PATH = "/autoclaw-proxy/proxy/autoclaw-task-list"
 
-// the desktop client's 「签到卡」 (2.5.x): an independent daily reward that
-// stacks with the tasks above. `X-Version` is the real app version — measured
-// 2026-11-26, the vendor answers the same card for 1.18.5 and 2.5.3, but the
-// client's own value is the honest one. The claim body is only a stable
-// `client_request_id`, so retries land on the same server-side idempotency key.
+// the desktop client's 「签到卡」 (2.6): an independent daily reward that
+// stacks with the tasks above. `X-Version` is the real app version — the
+// vendor answers the same card for several versions, but the 2.6 client's own
+// value is the honest one. The claim body is only a stable `client_request_id`,
+// so retries land on the same server-side idempotency key.
 const CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card"
 const CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim"
-const CHECKIN_CARD_VERSION = "2.5.3"
+const CHECKIN_CARD_VERSION = "2.6.0"
+// the 2.6 client's masquerade UA: the version is filled from the constant above
+// (never written twice), the Chrome / Electron build ids are the client's own
+const CHECKIN_CARD_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) zwork/${CHECKIN_CARD_VERSION} Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36`
 // the card's business codes (client's checkinCard handlers)
 const CARD_ALREADY_CLAIMED_CODE = 650_304
 const CARD_PROCESSING_CODE = 650_302
@@ -169,6 +172,10 @@ const CARD_IDENTITY_UNAVAILABLE_CODE = 650_303
 const WALLETS_PATH = "/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw"
 const LEGACY_WALLETS_PATH = "/agent-assetmgr/api/v1/wallet-instances?wallet_type=all&wallet_scope=all"
 const CAMPAIGN_LEDGER_PATH = "/agent-assetmgr/api/v1/ledgers_std?biz_app_id=autoclaw&page_size=200&wallet_scope=campaign"
+// the income-only ledger (all wallets, points, one page): the one-shot credit
+// check's snapshot/diff source. Same pathname as the campaign ledger, so the
+// two are separated by query only — never reuse fetchCampaignLedger for this.
+const INCOME_LEDGER_PATH = "/agent-assetmgr/api/v1/ledgers_std?asset_type=point&wallet_type=all&cursor=&page_size=50&flow_direction=income"
 
 // the login event: the vendor only records `autoclaw_user_active` (and pays the
 // 「用户登录奖励」campaign) when this request carries the official desktop
@@ -315,7 +322,7 @@ const codeOf = (payload) => {
   return null
 }
 
-// ── the desktop client's 「签到卡」 (2.5.x) ──────────────────────────────────
+// ── the desktop client's 「签到卡」 (2.6) ────────────────────────────────────
 //
 // The 2.5.x client stopped calling the task list for its daily reward and uses
 // a separate card instead: `GET …/checkin/card` reads it (claim state, the day's
@@ -323,25 +330,29 @@ const codeOf = (payload) => {
 // with a single `client_request_id` as the idempotency key. It pays on top of
 // the two task rewards (a desktop day is 500: 200 tasks + 300 card).
 //
-// Its headers are the client's own set: the signed fingerprint plus `X-Version:
-// 2.5.3`, `X-Request-ID` and `Accept: application/json` — and **not**
-// `X-Harness-Type` / `X-Client-Type` (this path is parsed by code that knows
-// nothing about magpie, so the plugin must look like the desktop client).
+// Its headers are the 2.6 client's own set: the signed fingerprint plus the
+// masquerade UA, `X-Version: 2.6.0`, `X-Tm: win` (fixed, never the host's),
+// `X-Request-ID` and `x-trace-id` (two independent UUIDs) and `Accept:
+// application/json` — and **not** `X-Harness-Type` / `X-Client-Type` (this path
+// is parsed by code that knows nothing about magpie, so the plugin must look
+// like the desktop client).
 function checkinCardHeaders(token, requestId = randomUUID()) {
   const timestamp = String(Math.max(0, Math.floor(Date.now() / 1000)))
   const sign = createHash("md5").update(`${AUTH_APP_ID}&${timestamp}&${AUTH_APP_KEY}`).digest("hex")
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json",
+    "User-Agent": CHECKIN_CARD_UA,
     "X-Version": CHECKIN_CARD_VERSION,
     "X-Product": "autoclaw",
-    "X-Tm": platformTm(),
+    "X-Tm": "win",
     "X-Lang": CLIENT_LANG,
     "X-Channel": CLIENT_CHANNEL,
     "X-Auth-Appid": AUTH_APP_ID,
     "X-Auth-TimeStamp": timestamp,
     "X-Auth-Sign": sign,
     "X-Request-ID": requestId,
+    "x-trace-id": randomUUID(),
   }
   if (token) headers.authorization = `Bearer ${stripBearer(token)}`
   return headers
@@ -372,24 +383,49 @@ const cardExpiresAt = (seconds) => {
   return n != null && n > 0 ? new Date(Date.now() + n * 1000).toISOString() : null
 }
 
+// the vendor's `biz_date` must be a literal `YYYY-MM-DD` (ASCII digits only):
+// a missing / malformed date is an unusable read, so the caller must not guess
+// or claim (the reference `valid_iso_day` in wasm/autoclaw/src/checkin_card.rs)
+const validIsoDay = (s) =>
+  typeof s === "string" && s.length === 10 && s[4] === "-" && s[7] === "-" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(s)
+
+// the 2.6 streak field is `current_streak_days` (the older `days` / `count` /
+// `streak_days` stay as a fallback so an upstream rollback keeps the display);
+// only a positive integer counts, anything else means "no streak information"
+const positiveDays = (v) => {
+  const n = toNum(v)
+  return n != null && n > 0 ? Math.floor(n) : undefined
+}
+
 // `GET …/checkin/card` → the normalized card, or null when the read is not
-// usable (code !== 0: protocol change / server trouble — the caller must not
-// guess or claim). Transport errors throw (the caller degrades to "no card").
+// usable (code !== 0: protocol change / server trouble; or no valid `biz_date`
+// — the caller must not guess or claim). `dayNotTurned` marks a card whose
+// server day is still behind the Beijing day: the claim must wait for it.
+// Transport errors throw (the caller degrades to "no card").
 async function readCheckinCard(token) {
   const payload = await checkinCardRequest("GET", CHECKIN_CARD_PATH, { token })
   if (codeOf(payload) !== 0) return null
   const data = payload?.data ?? {}
+  const bizDate = String(data?.biz_date ?? "").trim()
+  if (!validIsoDay(bizDate)) return null
   const daily = data?.daily ?? {}
   const streak = daily?.streak ?? {}
   const status = String(data?.claim_status ?? "").trim().toLowerCase()
   return {
-    bizDate: String(data?.biz_date ?? "").trim(),
+    bizDate,
+    dayNotTurned: bizDate < beijingDayOf(),
     visible: data?.card_visible === true,
     status,
     claimable: toNum(data?.total_claimable_amount) ?? 0,
     claimed: toNum(data?.claimed_amount) ?? 0,
     dailyAmount: toNum(daily?.amount) ?? 0,
-    streakDays: toNum(streak?.days) ?? toNum(streak?.count) ?? toNum(streak?.streak_days) ?? 0,
+    streakDays:
+      positiveDays(streak?.current_streak_days) ??
+      positiveDays(streak?.projected_current_streak_days) ??
+      positiveDays(streak?.days) ??
+      positiveDays(streak?.count) ??
+      positiveDays(streak?.streak_days) ??
+      0,
     todayCheckedIn: status === "claimed",
     expiresAt: cardExpiresAt(daily?.validity_seconds),
   }
@@ -403,31 +439,104 @@ function claimedCardAmount(data) {
   return items.reduce((sum, item) => (item?.replayed === true ? sum : sum + (toNum(item?.amount) ?? 0)), 0)
 }
 
-// `POST …/checkin/claim` → { kind:"claimed", amount } | { kind:"done" } |
-// { kind:"ineligible", reason } | { kind:"failed", reason }. An expired sign-in
-// throws (same semantics as the task segment); everything else is a verdict the
-// check-in reports without retrying.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// read the card back after a write: an expired sign-in still ends the whole
+// check-in, while any other failure is "no answer" — never a reason to drop a
+// credit the claim itself already reported
+async function readCardAfterWrite(token) {
+  try {
+    return await readCheckinCard(token)
+  } catch (e) {
+    if (e?.signIn === "expired" || e instanceof SignedOut) throw e
+    return null
+  }
+}
+
+// only a visible, day-turned card is an answer; hidden / unreadable / not yet
+// turned reads say nothing about the claim (the reference `verify_after_claim`)
+const readableCardStatus = (card) =>
+  card && card.visible && !card.dayNotTurned ? String(card.status ?? "").toLowerCase() : ""
+
+// after a `success` claim, read the card back (once, plus one 800 ms retry while
+// it still reads unclaimed): the card, not the write response, says what landed.
+// All-replay means today's reward was already there — done, never a fresh +N.
+// A card that cannot be re-read keeps the claim's own amount (serverVerified
+// stays false): an unreadable read-back must never lose a real credit.
+async function verifyCardClaim(token, amount, allReplayed) {
+  let after = await readCardAfterWrite(token)
+  if (readableCardStatus(after) === "unclaimed") {
+    await sleep(800)
+    after = await readCardAfterWrite(token)
+  }
+  const status = readableCardStatus(after)
+  if (status === "claimed") {
+    const finalAmount = after.claimed > 0 ? after.claimed : amount
+    if (allReplayed || !(finalAmount > 0)) return { kind: "done" }
+    return { kind: "claimed", amount: finalAmount, serverVerified: true }
+  }
+  // a claim still being paid out is pending, not done: the next poll must see
+  // the final state (the host has no `pending` outcome — it rides on `inactive`)
+  if (status === "processing") return { kind: "processing", reason: "连续签到已提交，奖励发放中，稍后再查" }
+  if (status === "unclaimed") return { kind: "failed", reason: "连续签到提交后复核卡片仍为未领取，请稍后重试" }
+  // hidden / unreadable / day not turned: no answer, trust the claim itself
+  if (allReplayed || !(amount > 0)) return { kind: "done" }
+  return { kind: "claimed", amount, serverVerified: false }
+}
+
+// the claim's own verdict was lost (transport error, malformed body, unknown
+// business code): one card read decides — claimed / processing / failed with the
+// reason. An unclaimed read here means the write never landed.
+async function reconcileCardClaim(token, reason) {
+  const after = await readCardAfterWrite(token)
+  const status = readableCardStatus(after)
+  if (status === "claimed") {
+    const amount = after.claimed > 0 ? after.claimed : 0
+    return amount > 0 ? { kind: "claimed", amount, serverVerified: true } : { kind: "done" }
+  }
+  if (status === "processing") return { kind: "processing", reason: "连续签到奖励发放中，稍后再查" }
+  return { kind: "failed", reason: `${reason}，请稍后重试` }
+}
+
+// `POST …/checkin/claim` → { kind:"claimed", amount, serverVerified } |
+// { kind:"done" } | { kind:"processing", reason } | { kind:"ineligible",
+// reason } | { kind:"failed", reason }. An expired sign-in throws (same
+// semantics as the task segment); every other result is either the response's
+// own verdict or, when that carries none, a card read-back.
 async function claimCheckinCard(token, idempotencyKey) {
   let payload
   try {
     payload = await checkinCardRequest("POST", CHECKIN_CLAIM_PATH, { token, body: { client_request_id: idempotencyKey } })
   } catch (e) {
-    if (e?.signIn === "expired") throw e
-    return { kind: "failed", reason: String(e?.message ?? e) }
+    if (e?.signIn === "expired" || e instanceof SignedOut) throw e
+    return reconcileCardClaim(token, String(e?.message ?? e))
   }
   const code = codeOf(payload)
   if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
   const reason = String(payload?.msg ?? payload?.message ?? "").trim() || `code=${code ?? "null"}`
-  // already taken / a claim still in flight: the poll or the next run sees the
-  // final state, so both read as done (never a retry of a write)
-  if (code === CARD_ALREADY_CLAIMED_CODE || code === CARD_PROCESSING_CODE) return { kind: "done" }
-  if (code === CARD_NOT_ELIGIBLE_CODE || code === CARD_IDENTITY_UNAVAILABLE_CODE) return { kind: "ineligible", reason }
-  if (code !== 0) return { kind: "failed", reason }
-  const data = payload?.data ?? {}
+  // already taken: today's reward is there, nothing more to take
+  if (code === CARD_ALREADY_CLAIMED_CODE) return { kind: "done" }
+  // processing is not success: let the next poll see the final state
+  if (code === CARD_PROCESSING_CODE) return { kind: "processing", reason: "连续签到奖励发放中，稍后再查" }
+  if (code === CARD_NOT_ELIGIBLE_CODE) return { kind: "ineligible", reason }
+  if (code === CARD_IDENTITY_UNAVAILABLE_CODE) return { kind: "failed", reason }
+  // an unknown business code carries no verdict: read the card back
+  if (code !== 0) return reconcileCardClaim(token, reason)
+  const data = payload?.data
+  if (!data || typeof data !== "object") return reconcileCardClaim(token, "领取响应格式异常")
   const result = String(data?.result ?? "").trim()
-  if (result !== "success" && result !== "partial_success") return { kind: "failed", reason: `领取结果异常（${result || "无 result"}）` }
+  // partial: some items landed, the rest did not — report failed so the next
+  // poll retries. The landed part is stated in the message but never counted as
+  // this round's credit (no invented +N).
+  if (result === "partial_success") {
+    const amount = claimedCardAmount(data)
+    return { kind: "failed", reason: `部分到账${amount > 0 ? ` +${amount}` : ""}，其余稍后重试` }
+  }
+  if (result !== "success") return reconcileCardClaim(token, `领取结果异常（${result || "无 result"}）`)
   const amount = claimedCardAmount(data)
-  return amount > 0 ? { kind: "claimed", amount } : { kind: "done" }
+  const items = Array.isArray(data?.items) ? data.items : []
+  const allReplayed = items.length > 0 && items.every((item) => item?.replayed === true)
+  return verifyCardClaim(token, amount, allReplayed)
 }
 
 // the claim's idempotency key: stable per account per Beijing day, so magpie's
@@ -736,14 +845,38 @@ const IDENTITY_PREFIX =
 // — the whole table is not in length order, each entry just must not be
 // shadowed by a shorter one above it)
 const FOREIGN_IDENTITIES = [
+  // ── ZCode (longest first, so the short `You are ZCode` never eats a longer
+  // sentence; `an agent for ZCode` is the sub-agent form) ──
   ["You are ZCode, an interactive coding agent", "You are an interactive coding agent"],
+  ["You are ZCode, an interactive agent", "You are an interactive coding agent"],
+  ["You are ZCode", "You are an interactive coding agent"],
+  ["an agent for ZCode", "an agent for a coding assistant"],
+  // ── Codex (three long forms first, `You are Codex` last) ──
   ["You are a coding agent running in the Codex CLI tool", "You are a coding agent running in a terminal CLI tool"],
   ["You are a coding agent running in the Codex CLI", "You are a coding agent running in a terminal CLI"],
   ["You are running as a coding agent in the Codex CLI", "You are running as a coding agent in a terminal CLI"],
+  ["You are Codex", "You are a coding agent"],
+  // ── Claude (SDK brand names longest first) ──
+  ["Anthropic's Claude Agent SDK", "the agent framework"],
+  ["the Claude Agent SDK", "the agent framework"],
   ["You are Claude Code", "You are a coding assistant"],
-  ["You are ZCode", "You are an interactive coding agent"],
-  ["You are an AI agent powered by DeepSeek Harness", "You are an AI agent powered by a local coding harness"],
-  // pi (earendil-works) preamble, a 2026-10-15 upstream 406 fingerprint: the
+  // ── DeepSeek Harness (full sentences with and without the comma, then the
+  // bare brand word; the neutral rewrite is the reference implementation's) ──
+  ["You are an AI agent, powered by DeepSeek Harness", "You are a helpful coding assistant"],
+  ["You are an AI agent powered by DeepSeek Harness", "You are a helpful coding assistant"],
+  ["DeepSeek Harness", "local coding harness"],
+  // ── Cursor (identity sentences and IDE-only phrases; never the bare word
+  // `cursor` — it is an ordinary English word, so only these full phrases) ──
+  ["You operate exclusively in Cursor, the world's best IDE", "You operate inside a local code editor"],
+  ["You operate exclusively in Cursor", "You operate inside a local code editor"],
+  ["operating in Cursor", "operating in a local code editor"],
+  ["running in Cursor", "running in a local code editor"],
+  ["powered by Cursor", "powered by a local assistant"],
+  ["an agent for Cursor", "an agent for a coding assistant"],
+  ["You are Cursor", "You are a coding agent"],
+  ["Cursor Agent", "the coding agent"],
+  ["Cursor IDE", "the local IDE"],
+  // ── pi (earendil-works) preamble, a 2026-10-15 upstream 406 fingerprint: the
   // gate matches the full sentence. The first rule drops the appositive tail
   // (", a coding agent harness") and keeps the rest verbatim; the second
   // covers the short form without that tail. Both tested through the real
@@ -753,7 +886,9 @@ const FOREIGN_IDENTITIES = [
     "You are an expert coding assistant operating inside pi",
   ],
   ["You are an expert coding assistant operating inside pi", "You are an expert coding assistant"],
-  ["You are Codex", "You are a coding agent"],
+  // ── other CLI / agent identity lines (magpie-community rewrite list) ──
+  ["You are Kimi Code", "You are a coding agent"],
+  ["Hermes Agent", "a coding agent"],
 ]
 
 // find `from` in `text`, folding ASCII case only (index arithmetic stays on
@@ -832,9 +967,49 @@ function normalizeSystemPrompt(body) {
   else messages.unshift({ role: "system", content: IDENTITY_PREFIX })
 }
 
+// the proxy refuses historical thinking fields (plugins#437): drop the keys
+// from every message instead of folding them into the content — a trace in the
+// text would teach the model to mimic output markers. Tool-call ids, results,
+// image parts and message order are left untouched.
+const REASONING_KEYS = ["reasoning_content", "reasoningContent", "reasoning"]
+
+function stripReasoningFields(body) {
+  const messages = body?.messages
+  if (!Array.isArray(messages)) return
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue
+    for (const key of REASONING_KEYS) delete message[key]
+  }
+}
+
 function rewriteIdentities(text) {
   for (const [from, to] of FOREIGN_IDENTITIES) text = replaceAllIgnoreAsciiCase(text, from, to)
   return text
+}
+
+// the 406 hint: the proxy refuses a request with an empty body, so the reason
+// is unknown. Stay neutral across the directions we measured (max_tokens, the
+// system head, request shape) instead of pinning it on the prompt. The
+// forwarder returns a Response and magpie reads its message; this plugin keeps
+// no per-account cooldown / quota penalty for a 406.
+const UPSTREAM_406_HINT =
+  "；上游拒收（406）且未给出原因，可能的方向：① 请求体 max_tokens 取小值会被预校验拦截（网关已把 10000 以下的小正整数归一到 10000）" +
+  "② system 首句命中逐字指纹，可在设置里切到「替换」模式或把脱敏后的 system 提示词发到项目 issue" +
+  "③ 请求形态被上游风控拦截；若三项均已排除，请把脱敏后的请求发到项目 issue"
+
+// 406 with an empty body (or a body carrying no business code) is the
+// content-policy refusal shape: there is nothing to classify on
+function isEmpty406(status, text) {
+  if (status !== 406) return false
+  const trimmed = String(text ?? "").trim()
+  if (!trimmed) return true
+  try {
+    const parsed = JSON.parse(trimmed)
+    const coded = parsed && typeof parsed === "object" && (parsed.code != null || parsed.error?.code != null)
+    return !coded
+  } catch {
+    return true
+  }
 }
 
 // ── the model catalog ──────────────────────────────────────────────────────
@@ -1168,6 +1343,196 @@ async function readCampaignForCheckin(access) {
   }
 }
 
+// ── the one-shot credit check (stage D) ─────────────────────────────────────
+//
+// Before a write the check-in snapshots the total wallet balance and the
+// income-only ledger; after the write it reads both once and diffs. A real
+// credit means the ledger gained a non-campaign row (or, failing that, the
+// balance rose by more than a rounding whisker). This mirrors the reference
+// `checkin_observe.rs` without its watch state machine: one observation, and a
+// failed read never kills the sign-in.
+//
+// The activity rewards (user-info login payouts) live in the *campaign* rows;
+// counting them would credit a sign-in that never happened, so they are
+// excluded here, matching promotion.rs's `is_reward`.
+const CAMPAIGN_EVENT_PREFIXES = ["autoclaw_user_active", "autoclaw_user_signup_day", "autoclaw_weekly_perks"]
+const CAMPAIGN_ACTIVITY_PREFIXES = [
+  "autoclaw_user_active_reward",
+  "autoclaw_user_active_bonus",
+  "autoclaw_new_user_day_1_to_7_bonus",
+  "autoclaw_weekly_perks",
+]
+
+// the reference `promotion::is_reward`: event_type prefixes are the primary key,
+// activity_id prefixes only fill rows that carry no event_type
+function isCampaignReward(entry) {
+  const md = entry?.metadata && typeof entry.metadata === "object" ? entry.metadata : {}
+  const event = String(md.event_type ?? "")
+  if (CAMPAIGN_EVENT_PREFIXES.some((p) => event.startsWith(p)) || event.includes("weekly_perks")) return true
+  const activity = String(md.activity_id ?? entry?.activity_id ?? "")
+  return CAMPAIGN_ACTIVITY_PREFIXES.some((p) => activity.startsWith(p)) || activity.includes("weekly_perks")
+}
+
+// a non-campaign credit's point value, or null when the row is not a sign-in
+// credit (campaign reward / debit / expire / non-positive)
+function nonCampaignIncomePoints(entry) {
+  if (!entry || typeof entry !== "object") return null
+  if (isCampaignReward(entry)) return null
+  const mutation = String(entry.mutation_type ?? "").trim().toLowerCase()
+  if (mutation === "debit" || mutation === "expire") return null
+  const amount = toNum(entry.amount)
+  if (amount == null || amount <= 0) return null
+  return amount
+}
+
+// a row's stable identity: an explicit id when present, else a hash over the
+// fields the vendor repeats across reads (occurred_at and created_at both, as
+// the live rows carry either)
+function incomeFingerprint(entry) {
+  for (const key of ["id", "ledger_id", "entry_id", "transaction_id", "biz_id"]) {
+    const id = entry?.[key]
+    if (id != null && String(id).trim() !== "") return `id:${String(id).trim()}`
+  }
+  return `h:${createHash("sha256")
+    .update(
+      JSON.stringify([
+        entry?.wallet_id,
+        entry?.amount,
+        entry?.description,
+        entry?.mutation_type,
+        entry?.created_at ?? entry?.occurred_at,
+        entry?.wallet_expires_at,
+        entry?.metadata,
+      ]),
+    )
+    .digest("hex")}`
+}
+
+// the readable snapshot: Map<fingerprint, count> over the non-campaign credits
+function snapshotIncome(entries) {
+  const counts = new Map()
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (nonCampaignIncomePoints(entry) == null) continue
+    const key = incomeFingerprint(entry)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return counts
+}
+
+// consume the snapshot one row at a time; every after-row without a matching
+// pre-write row is new, so the gain is the sum of those rows (never a raw
+// count comparison)
+function diffIncomePoints(beforeCounts, afterEntries) {
+  const remaining = new Map(beforeCounts instanceof Map ? beforeCounts : [])
+  let gained = 0
+  for (const entry of Array.isArray(afterEntries) ? afterEntries : []) {
+    const points = nonCampaignIncomePoints(entry)
+    if (points == null) continue
+    const key = incomeFingerprint(entry)
+    const held = remaining.get(key) ?? 0
+    if (held > 0) {
+      remaining.set(key, held - 1)
+      continue
+    }
+    gained += points
+  }
+  return gained
+}
+
+// the total wallet balance (v2 `total_balance`), null when unreadable; an auth
+// failure is still expired
+async function readCheckinBalance(access) {
+  const payload = await userapiRequest("GET", WALLETS_PATH, { token: access })
+  const code = codeOf(payload)
+  if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，请重新登录")
+  if (code !== 0) return null
+  return toNum(payload?.data?.total_balance)
+}
+
+// the income-only ledger's entries (a live read, never the display cache); a
+// 401 / auth code is expired, any other failure is a plain error
+async function fetchIncomeEntries(access) {
+  let res
+  try {
+    res = await fetch(`${userapiBase()}${INCOME_LEDGER_PATH}`, {
+      headers: userapiHeaders(access),
+      signal: AbortSignal.timeout(8_000),
+    })
+  } catch (e) {
+    throw new Error(`AutoClaw 积分收入流水请求失败：${e?.message ?? e}`)
+  }
+  if (res.status === 401) throw expired("AutoClaw 登录态已失效，请重新登录")
+  if (!res.ok) throw new Error(`AutoClaw 积分收入流水 HTTP ${res.status}`)
+  const payload = await res.json().catch(() => null)
+  const code = codeOf(payload)
+  if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，请重新登录")
+  if (!payload || code !== 0 || !payload.data) throw new Error(`AutoClaw 积分收入流水异常 code=${code ?? "null"}`)
+  return Array.isArray(payload.data.entries) ? payload.data.entries : null
+}
+
+// one snapshot of both reads. Any non-auth failure is null = "could not read"
+// (the check is never allowed to fail the sign-in); an expired sign-in throws.
+async function readCreditSnapshot(access) {
+  const [balRes, incRes] = await Promise.allSettled([readCheckinBalance(access), fetchIncomeEntries(access)])
+  for (const settled of [balRes, incRes]) {
+    if (settled.status === "rejected" && (settled.reason?.signIn === "expired" || settled.reason instanceof SignedOut))
+      throw settled.reason
+  }
+  const balance = balRes.status === "fulfilled" ? balRes.value : null
+  const entries = incRes.status === "fulfilled" ? incRes.value : null
+  const income = entries ? { entries, counts: snapshotIncome(entries) } : null
+  return { balance, income }
+}
+
+// one after-write observation → confirmed{points} | notObserved | unavailable
+async function observeCreditArrival(access, before) {
+  // nothing was readable before the write: there is no baseline to diff
+  if (before.balance == null && before.income == null) return { kind: "unavailable" }
+  const after = await readCreditSnapshot(access)
+  const ledgerGain =
+    before.income && after.income ? diffIncomePoints(before.income.counts, after.income.entries) : 0
+  if (ledgerGain > 0) return { kind: "confirmed", points: ledgerGain }
+  const balanceGain =
+    before.balance != null && after.balance != null ? after.balance - before.balance : 0
+  if (Number.isFinite(balanceGain) && balanceGain > 0.001)
+    return { kind: "confirmed", points: Math.round(balanceGain) }
+  const balanceChecked = before.balance != null && after.balance != null
+  const incomeChecked = before.income != null && after.income != null
+  // neither side read: the check is unavailable, not a miss
+  if (!balanceChecked && !incomeChecked) return { kind: "unavailable" }
+  // an income ledger that was empty both before and after carries no baseline,
+  // so it cannot tell a missed credit from an account whose ledger has never
+  // held rows: fall back to "unavailable" rather than failing the day
+  if (incomeChecked && before.income.entries.length === 0 && after.income.entries.length === 0)
+    return { kind: "unavailable" }
+  return { kind: "notObserved" }
+}
+
+// fold the observation into the merged check-in result: confirmed → keep the
+// reported credit and say how much was seen; not-observed → downgrade the
+// claim to failed (the poll retries); unavailable → keep the outcome, add a note
+function applyCreditCheck(result, observation) {
+  if (!observation) return result
+  if (observation.kind === "confirmed") {
+    return {
+      ...result,
+      message: `${result.message ? `${result.message}；` : ""}已核对积分到账 +${observation.points}`,
+    }
+  }
+  if (observation.kind === "notObserved") {
+    return {
+      ...result,
+      outcome: "failed",
+      credit: 0,
+      message: "签到接口返回完成，但余额与积分流水均未见新增积分，请稍后重试",
+    }
+  }
+  return {
+    ...result,
+    message: `${result.message ? `${result.message}；` : ""}余额与流水复核暂不可用，请以官方余额为准`,
+  }
+}
+
 // the cache: 10 minutes per account key and cache instance; failures are not
 // cached (the next usage retries at once), null (protocol change) is; checkin
 // clears it when user-info reached the server or a card was just claimed (the
@@ -1490,6 +1855,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
             chat.model = route.bodyModel
             normalizeMaxTokens(chat)
             normalizeSystemPrompt(chat)
+            stripReasoningFields(chat)
             let cred
             try {
               cred = await fresh(getAuth)
@@ -1538,6 +1904,13 @@ export async function AutoClawAuthPlugin({ client } = {}) {
                 return refusalResponse(429, `AutoClaw: ${refusal.message || "额度已用完"}`, "kept", "rate_limit_error")
               if (refusal?.kind === "banned")
                 return refusalResponse(403, `AutoClaw: ${refusal.message || "账号被封禁"}`, "kept", "permission_error")
+              // an empty 406 is the content-policy refusal shape: keep the 406
+              // and the neutral hint (no per-account cooldown — the forwarder
+              // returns a Response, there is no plugin-side penalty state)
+              if (isEmpty406(res.status, body)) {
+                const detail = body.trim() ? `：${body.slice(0, 4096)}` : ""
+                return errorResponse(406, `AutoClaw 上游拒收请求${UPSTREAM_406_HINT}${detail}`)
+              }
               const message = `AutoClaw 上游返回 ${res.status}: ${body.slice(0, 4096) || "无错误说明"}`
               return res.status === 401 || res.status === 403
                 ? refusalResponse(res.status, message, "expired")
@@ -1758,6 +2131,30 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           return { ...result, message: result.message ? `${result.message}；${rewardText}` : rewardText }
         }
 
+        // ①c the one-shot credit check: the before snapshot is taken lazily
+        // right before the first write (card claim / task press), so a day that
+        // writes nothing (done / inactive) never pays for two extra reads. A
+        // non-auth read failure is inconclusive and never fails the sign-in; an
+        // expired sign-in still throws. The reads never touch the display
+        // caches, so `usage()`'s activity windows stay clean.
+        const creditBefore = { taken: false, balance: null, income: null }
+        const takeCreditBefore = async () => {
+          if (creditBefore.taken) return
+          creditBefore.taken = true
+          const snap = await readCreditSnapshot(a.access)
+          creditBefore.balance = snap.balance
+          creditBefore.income = snap.income
+        }
+        // apply the observation only when a claim was reported and a write
+        // actually happened, then the activity note (so its miss text stays the
+        // last segment, as before)
+        const finish = async (result) => {
+          let out = result
+          if (out.outcome === "claimed" && creditBefore.taken)
+            out = applyCreditCheck(out, await observeCreditArrival(a.access, creditBefore))
+          return note(out)
+        }
+
         // ①b the desktop client's 「签到卡」: an independent +300/day that
         // stacks with the tasks (a desktop day is 500: 200 tasks + 300 card).
         // Read and claimed *before* the task list, so the `inactive` returns
@@ -1772,35 +2169,61 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
           card = null // unreadable: don't guess, don't claim
         }
-        if (card && card.visible) {
-          // claimed / processing / nothing left to take: the poll or the next
-          // run sees the final state, so no write is attempted
-          const settled = card.status === "claimed" || card.status === "processing" || !(card.claimable > 0)
-          cardResult = settled
-            ? { kind: "done" }
-            : await claimCheckinCard(
-                a.access,
-                checkinClientRequestId(accountKey(ID, a), card.bizDate || beijingDayOf()),
-              )
+        if (card && card.dayNotTurned) {
+          // the vendor's day has not turned yet: a claim now would take the
+          // wrong day's card. No write, no cache change — magpie's next poll
+          // retries. This check runs before visibility and claim state (the
+          // reference `parse_card` order). The activity reward above is
+          // independent of the card's day and has already run.
+          cardResult = { kind: "dayNotTurned", bizDate: card.bizDate }
+        } else if (card && card.visible) {
+          // processing is pending, not done (its final state comes later); a
+          // claimed / empty card has nothing left to take
+          cardResult =
+            card.status === "processing"
+              ? { kind: "processing", reason: "连续签到奖励发放中，稍后再查" }
+              : card.status === "claimed" || !(card.claimable > 0)
+                ? { kind: "done" }
+                : await (async () => {
+                    await takeCreditBefore()
+                    return claimCheckinCard(
+                      a.access,
+                      checkinClientRequestId(accountKey(ID, a), card.bizDate || beijingDayOf()),
+                    )
+                  })()
           // a claim changed today's card: the usage row's cached read is stale
           if (cardResult.kind === "claimed") cardCache.delete(accountKey(ID, a))
         }
+        // the streak rides on the card segment only (no card read = unknown,
+        // never a guess): 「连续 N 天」 / 「连签 N 天」 as the reference summary
+        const streakDays = card && card.streakDays > 0 ? Math.floor(card.streakDays) : 0
+        const streakText = streakDays > 0 ? ` · 连签 ${streakDays} 天` : ""
         // the card's message segment (skipped appends nothing)
         const cardText =
           cardResult.kind === "claimed"
-            ? `签到卡 +${fmtPoints(cardResult.amount)}`
+            ? `签到卡 +${fmtPoints(cardResult.amount)}${streakText}`
             : cardResult.kind === "done"
-              ? "签到卡今日已领"
-              : cardResult.kind === "ineligible"
-                ? `签到卡不可领（${cardResult.reason}）`
-                : cardResult.kind === "failed"
-                  ? `签到卡：${cardResult.reason}`
-                  : ""
+              ? `签到卡今日已领${streakText}`
+              : cardResult.kind === "dayNotTurned"
+                ? `官方签到尚未跨日（服务端日期 ${cardResult.bizDate}），稍后自动重试`
+                : cardResult.kind === "ineligible"
+                  ? `签到卡不可领（${cardResult.reason}）`
+                  : cardResult.kind === "processing"
+                    ? `签到卡：${cardResult.reason}`
+                    : cardResult.kind === "failed"
+                      ? `签到卡：${cardResult.reason}`
+                      : ""
         const withCard = (message) => (cardText ? (message ? `${message}；${cardText}` : cardText) : message)
+        // the day has not turned: the task segment stays inactive (the
+        // reference `TaskPart::Inactive`) — no task list read, no task-complete
+        if (cardResult.kind === "dayNotTurned") return note({ outcome: "inactive", credit: 0, message: withCard("") })
 
         // one task's press → { kind:"claimed", reward } | { kind:"done" } |
         // { kind:"failed", reason }; auth failures throw expired
         const press = async (taskId) => {
+          // the pre-write snapshot must precede the first write, whichever
+          // segment (card or task) performs it
+          await takeCreditBefore()
           let payload
           try {
             payload = await userapiRequest("POST", TASK_COMPLETE_PATH, { token: a.access, body: { task_id: taskId } })
@@ -1831,15 +2254,19 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           tasks = null
         }
 
+        // the inspiration-center task (daily_inspiration_center) is a zombie:
+        // the server marks it completed and answers task-complete with
+        // already_completed, but no vendor has ever paid its 200 (2026-11-26
+        // ledgers: every day is 200 task + 300 card, never +200 more; neither
+        // the desktop client nor the web app ships the feature at all). Skip
+        // pressing it — it would cost a request and report a phantom credit.
         let signin
-        let inspiration
         if (Array.isArray(tasks)) {
           const signinTask = tasks.find((t) => t?.task_id === DAILY_SIGNIN_TASK_ID)
-          const inspirationTask = tasks.find((t) => t?.task_id === INSPIRATION_TASK_ID)
           // no task to press: the card alone decides the outcome. Pre-0.6.0
           // this returned `inactive` right here, which would lose the card on
           // every day the vendor shipped an empty task list.
-          if (!signinTask && !inspirationTask) {
+          if (!signinTask) {
             if (cardResult.kind === "skipped") return note({ outcome: "inactive", message: "当前没有签到活动" })
             const outcome =
               cardResult.kind === "claimed"
@@ -1850,19 +2277,13 @@ export async function AutoClawAuthPlugin({ client } = {}) {
                     ? "failed"
                     : "inactive"
             const credit = cardResult.kind === "claimed" ? cardResult.amount : 0
-            return note({ outcome, credit, message: withCard("当前没有签到任务") })
+            return finish({ outcome, credit, message: withCard("当前没有签到任务") })
           }
-          const skipped = { kind: "done" }
-          signin = !signinTask || String(signinTask.status ?? "") === "completed" ? skipped : await press(DAILY_SIGNIN_TASK_ID)
-          inspiration =
-            !inspirationTask || String(inspirationTask.status ?? "") === "completed" ? skipped : await press(INSPIRATION_TASK_ID)
+          signin = String(signinTask.status ?? "") === "completed" ? { kind: "done" } : await press(DAILY_SIGNIN_TASK_ID)
         } else {
           signin = await press(DAILY_SIGNIN_TASK_ID)
-          inspiration = await press(INSPIRATION_TASK_ID)
         }
 
-        const credit =
-          (signin.reward ?? 0) + (inspiration.reward ?? 0) + (cardResult.kind === "claimed" ? cardResult.amount : 0)
         const signinText =
           signin.kind === "claimed"
             ? signin.reward > 0
@@ -1871,21 +2292,33 @@ export async function AutoClawAuthPlugin({ client } = {}) {
             : signin.kind === "done"
               ? "今天已签到"
               : `签到失败：${signin.reason}`
-        const inspirationText =
-          inspiration.kind === "claimed"
-            ? inspiration.reward > 0
-              ? `灵感中心已领取 ${inspiration.reward} 积分`
-              : "灵感中心已领取"
-            : inspiration.kind === "done"
-              ? "灵感中心今日已领"
-              : `灵感中心：${inspiration.reason}`
+        // the reference `merge_parts` order: failed < pending < claimed < done <
+        // ineligible. A card still being paid out (or whose claim failed) must
+        // not be hidden behind a paid task — the next poll has to retry it; an
+        // ineligible card never blocks a paid task. `processing` becomes the
+        // existing `inactive` (the host has no `pending` outcome).
+        const rank = { failed: 0, processing: 1, claimed: 2, done: 3, ineligible: 4, inactive: 5 }
+        const cardState =
+          cardResult.kind === "claimed" || cardResult.kind === "done" || cardResult.kind === "failed" ||
+          cardResult.kind === "processing" || cardResult.kind === "ineligible"
+            ? cardResult.kind
+            : "inactive"
+        const taskState = signin.kind === "claimed" || signin.kind === "failed" ? signin.kind : signin.kind === "done" ? "done" : "inactive"
+        const best = rank[cardState] <= rank[taskState] ? cardState : taskState
         const outcome =
-          signin.kind === "claimed" || inspiration.kind === "claimed" || cardResult.kind === "claimed"
-            ? "claimed"
-            : signin.kind === "failed" || inspiration.kind === "failed"
-              ? "failed"
-              : "done"
-        return note({ outcome, credit, message: withCard(`${signinText}；${inspirationText}`) })
+          best === "failed"
+            ? "failed"
+            : best === "processing"
+              ? "inactive"
+              : best === "claimed"
+                ? "claimed"
+                : best === "done"
+                  ? "done"
+                  : "inactive"
+        const credit = outcome === "claimed"
+          ? (cardResult.kind === "claimed" ? cardResult.amount : 0) + (signin.kind === "claimed" ? signin.reward ?? 0 : 0)
+          : 0
+        return finish({ outcome, credit, message: withCard(signinText) })
       },
       methods,
     },
@@ -1977,7 +2410,6 @@ export const _internal = {
   webBase,
   webEntryUrl,
   webEntryHintText,
-  INSPIRATION_TASK_ID,
   WEB_ENTRY_WINDOW,
   TASK_LIST_PATH,
   CHECKIN_CARD_PATH,

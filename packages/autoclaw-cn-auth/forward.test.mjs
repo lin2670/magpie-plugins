@@ -1,0 +1,251 @@
+// Phase E: the forwarding chain's three defenses. A separate file from
+// index.test.mjs on purpose — another change is rewriting that file in
+// parallel, and this stage must not collide with it.
+//
+// Every case is end-to-end through the plugin's loader against the fake
+// upstream (fake.mjs): we assert the body the plugin actually forwards, not an
+// internal function. No network, no real token.
+
+import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test"
+import { Database } from "bun:sqlite"
+import { rmSync, mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { AutoClawAuthPlugin, _internal } from "./index.mjs"
+import { fakeAutoClaw } from "./fake.mjs"
+
+let fake
+let plugin
+let saved = {}
+let tmpDir
+let usageSeq = 0
+const client = { auth: { set: async ({ body }) => (saved = body) } }
+const getAuth = async () => saved
+
+beforeAll(async () => {
+  fake = fakeAutoClaw()
+  tmpDir = mkdtempSync(join(tmpdir(), "autoclaw-forward-test-"))
+  const dbPath = join(tmpDir, "agent2api.db")
+  const db = new Database(dbPath)
+  db.run("CREATE TABLE accounts (id TEXT PRIMARY KEY, provider TEXT, enabled INTEGER, data TEXT)")
+  db.run("INSERT INTO accounts VALUES (?, ?, 1, ?)", [
+    "user-20260001",
+    "autoclaw",
+    JSON.stringify({
+      id: "user-20260001",
+      provider: "autoclaw",
+      accessToken: fake.state.access,
+      refreshToken: fake.state.refresh,
+      deviceId: fake.state.deviceId,
+      expiresAt: Date.now() + 3600e3,
+      name: "138****8000",
+      userId: "20260001",
+    }),
+  ])
+  db.close()
+  process.env.AUTOCLAW_USERAPI_BASE_URL = fake.base
+  process.env.AUTOCLAW_UPSTREAM_BASE_URL = fake.proxyBase
+  process.env.AGENT2API_DB = dbPath
+  process.env.AUTOCLAW_USERINFO_ALT_BASE_URL = "http://127.0.0.1:1"
+})
+
+afterAll(() => {
+  fake.server.stop(true)
+  rmSync(tmpDir, { recursive: true, force: true })
+  delete process.env.AUTOCLAW_USERINFO_ALT_BASE_URL
+})
+
+beforeEach(async () => {
+  fake.state.reset()
+  saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3, accountId: "138****8000", name: "138****8000", source: "agent2api" }
+  plugin = await AutoClawAuthPlugin({ client })
+  _internal.setUsageStatePath(join(tmpDir, `usage-${++usageSeq}.json`))
+  _internal.campaignCache.clear()
+  _internal.cardCache.clear()
+})
+
+// forward one chat body through the plugin's loader; the fake records the body
+// the plugin actually sent
+const call = async (body) => {
+  const loader = await plugin.auth.loader(getAuth)
+  return loader.fetch(`${fake.proxyBase}/chat/completions`, { method: "POST", body: JSON.stringify(body) })
+}
+
+const forwarded = () => fake.state.chatCalls.at(-1)
+
+// the identity phrases the gate refuses and their neutral rewrites (the task's
+// table, grouped by family below)
+const ZCODE_RULES = [
+  ["You are ZCode, an interactive agent", "You are an interactive coding agent"],
+  ["an agent for ZCode", "an agent for a coding assistant"],
+]
+const CLAUDE_RULES = [
+  ["Anthropic's Claude Agent SDK", "the agent framework"],
+  ["the Claude Agent SDK", "the agent framework"],
+]
+const DEEPSEEK_RULES = [
+  ["You are an AI agent, powered by DeepSeek Harness", "You are a helpful coding assistant"],
+  // the pre-existing rule (no comma) keeps covering its own form after the
+  // target changed from "powered by a local coding harness" to the neutral one
+  ["You are an AI agent powered by DeepSeek Harness", "You are a helpful coding assistant"],
+  ["DeepSeek Harness", "local coding harness"],
+]
+const CURSOR_SENTENCE_RULES = [
+  ["You operate exclusively in Cursor, the world's best IDE", "You operate inside a local code editor"],
+  ["You operate exclusively in Cursor", "You operate inside a local code editor"],
+]
+const CURSOR_PHRASE_RULES = [
+  ["operating in Cursor", "operating in a local code editor"],
+  ["running in Cursor", "running in a local code editor"],
+  ["powered by Cursor", "powered by a local assistant"],
+  ["an agent for Cursor", "an agent for a coding assistant"],
+]
+const CURSOR_BRAND_RULES = [
+  ["You are Cursor", "You are a coding agent"],
+  ["Cursor Agent", "the coding agent"],
+  ["Cursor IDE", "the local IDE"],
+]
+const OTHER_RULES = [
+  ["You are Kimi Code", "You are a coding agent"],
+  ["Hermes Agent", "a coding agent"],
+]
+
+// assert every rule in a group rewrites the system message to its neutral form
+const expectRewritten = async (rules) => {
+  for (const [from, to] of rules) {
+    await call({ model: "glm-5.3", stream: false, messages: [{ role: "system", content: `${from}.` }] })
+    const content = forwarded().messages[0].content
+    expect(content).toContain(to)
+    expect(content).not.toContain(from)
+  }
+}
+
+describe("forwarding: history reasoning fields (E.1)", () => {
+  test("29: the three reasoning keys are removed from every message, content untouched", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "assistant", content: "visible answer", reasoning_content: "trace-a", reasoning: "trace-b", reasoningContent: "trace-c" },
+        { role: "user", content: "next" },
+      ],
+    })
+    const messages = forwarded().messages
+    const assistant = messages.find((m) => m.role === "assistant")
+    expect(assistant.content).toBe("visible answer")
+    expect("reasoning_content" in assistant).toBe(false)
+    expect("reasoning" in assistant).toBe(false)
+    expect("reasoningContent" in assistant).toBe(false)
+    // the other messages and their order are untouched
+    expect(messages.find((m) => m.role === "user").content).toBe("next")
+    expect(messages.map((m) => m.role)).toEqual(["system", "assistant", "user"])
+  })
+
+  test("30: tool_calls keep their ids and structure, tool results keep their ids", async () => {
+    const toolCalls = [
+      { id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a"}' } },
+      { id: "call_2", type: "function", function: { name: "write_file", arguments: '{"path":"b"}' } },
+    ]
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "assistant", content: null, tool_calls: toolCalls, reasoning_content: "trace" },
+        { role: "tool", tool_call_id: "call_1", content: "result" },
+      ],
+    })
+    const messages = forwarded().messages
+    const assistant = messages.find((m) => m.role === "assistant")
+    expect(assistant.tool_calls).toEqual(toolCalls)
+    expect(assistant.content).toBeNull()
+    expect("reasoning_content" in assistant).toBe(false)
+    const tool = messages.find((m) => m.role === "tool")
+    expect(tool.tool_call_id).toBe("call_1")
+    expect(tool.content).toBe("result")
+    expect(messages.map((m) => m.role)).toEqual(["system", "assistant", "tool"])
+  })
+})
+
+describe("forwarding: identity rewrites (E.2)", () => {
+  test("31a: ZCode identity and sub-agent sentences become neutral", async () => {
+    await expectRewritten(ZCODE_RULES)
+  })
+
+  test("31b: the Claude Agent SDK brand names become the agent framework", async () => {
+    await expectRewritten(CLAUDE_RULES)
+  })
+
+  test("31c: DeepSeek Harness sentences and brand word become neutral", async () => {
+    await expectRewritten(DEEPSEEK_RULES)
+  })
+
+  test("31d: the Cursor identity sentences become a local code editor", async () => {
+    await expectRewritten(CURSOR_SENTENCE_RULES)
+  })
+
+  test("31e: the Cursor surrounding phrases become local", async () => {
+    await expectRewritten(CURSOR_PHRASE_RULES)
+  })
+
+  test("31f: the Cursor brand forms become neutral", async () => {
+    await expectRewritten(CURSOR_BRAND_RULES)
+  })
+
+  test("31g: Kimi Code and Hermes Agent become neutral", async () => {
+    await expectRewritten(OTHER_RULES)
+  })
+
+  test("32: a bare `cursor` is not rewritten (only the IDE phrases are)", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "Move the cursor to the end of the line." },
+        { role: "user", content: "移动 cursor 到行尾" },
+      ],
+    })
+    const messages = forwarded().messages
+    expect(messages[0].content).toContain("Move the cursor to the end of the line.")
+    expect(messages[1].content).toBe("移动 cursor 到行尾")
+  })
+
+  test("33: identity lines in user / assistant messages are left alone", async () => {
+    const userText = "You are Cursor. You operate exclusively in Cursor."
+    const assistantText = "You are Kimi Code and Hermes Agent"
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "system only" },
+        { role: "user", content: userText },
+        { role: "assistant", content: assistantText },
+      ],
+    })
+    const messages = forwarded().messages
+    expect(messages.find((m) => m.role === "user").content).toBe(userText)
+    expect(messages.find((m) => m.role === "assistant").content).toBe(assistantText)
+  })
+})
+
+describe("forwarding: the empty 406 (E.3)", () => {
+  test("34: an empty 406 is a content-policy refusal with a neutral hint and no account penalty", async () => {
+    fake.state.proxy406Empty = true
+    const res = await call({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] })
+    // the status is passed through; only the wording is normalized
+    expect(res.status).toBe(406)
+    const body = await res.json()
+    const message = body.error.message
+    // neutral multi-direction hint, not prompt-only
+    expect(message).toContain("max_tokens")
+    expect(message).toContain("system")
+    expect(message).toContain("请求形态")
+    // never routed through the quota / banned / expired refusal path
+    expect(res.headers.get("x-magpie-sign-in")).toBeNull()
+    expect(message).not.toContain("额度已用完")
+    expect(message).not.toContain("封禁")
+    // the request never reached the upstream chat handler
+    expect(fake.state.chatCalls).toHaveLength(0)
+  })
+})

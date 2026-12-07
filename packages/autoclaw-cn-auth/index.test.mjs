@@ -268,15 +268,16 @@ describe("renewal", () => {
 })
 
 describe("checkin", () => {
-  // the two daily tasks, in press order
+  // the one task still pressed (the inspiration-center task is retired: the
+  // server marks it completed but never paid it — no press, no message)
   const pressed = () => fake.state.taskCalls.map((c) => c.task_id)
 
-  test("user-info runs first, then both daily tasks, and the message has no miss note", async () => {
+  test("user-info runs first, then the daily task, and the message has no miss note", async () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("签到成功，获得 200 积分")
-    expect(result.message).toContain("灵感中心已领取 200 积分")
+    expect(result.message).not.toContain("灵感中心")
     expect(result.message).not.toContain("活动奖励未触发")
 
     // the official desktop fingerprint reached the fake
@@ -294,38 +295,36 @@ describe("checkin", () => {
       createHash("md5").update(`100003&${h["x-auth-timestamp"]}&38d2391985e2369a5fb8227d8e6cd5e5`).digest("hex"),
     )
 
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
     expect(fake.state.taskListCalls).toBe(1)
   })
 
-  test("a second press the same day is 'done' for both", async () => {
+  test("a second press the same day is 'done'", async () => {
     await plugin.auth.checkin(getAuth)
     const again = await plugin.auth.checkin(getAuth)
     expect(again.outcome).toBe("done")
     expect(again.credit).toBe(0)
     expect(again.message).toContain("已签到")
-    expect(again.message).toContain("灵感中心")
-    // the task list reports both completed: neither task is pressed again
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    // the task list reports it completed: the task is not pressed again
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("user-info failure is reported but never blocks the check-in", async () => {
     fake.state.userInfoCode = 500_001
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("签到成功，获得 200 积分")
     expect(result.message.endsWith("活动奖励未触发（登录未上报）")).toBe(true)
   })
 
-  test("a completed daily_signin in the task list is skipped, the inspiration center is still pressed", async () => {
+  test("a completed daily_signin in the task list is skipped and the day is 'done'", async () => {
     fake.state.signinDone = true
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(200)
-    expect(pressed()).toEqual(["daily_inspiration_center"])
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBe(0)
+    expect(pressed()).toEqual([])
     expect(result.message).toContain("今天已签到")
-    expect(result.message).toContain("灵感中心已领取 200 积分")
   })
 
   test("an empty task list is 'inactive' with nothing pressed", async () => {
@@ -336,12 +335,12 @@ describe("checkin", () => {
     expect(pressed()).toEqual([])
   })
 
-  test("an unanswered task list falls back to pressing both tasks", async () => {
+  test("an unanswered task list falls back to pressing the task", async () => {
     fake.state.taskListMode = "error"
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(result.credit).toBe(200)
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("a 403 quota on the task list throws {quota, signIn:kept} without renewing", async () => {
@@ -358,42 +357,19 @@ describe("checkin", () => {
     expect(pressed()).toEqual([])
   })
 
-  test("a failing inspiration task does not block the sign-in credit", async () => {
-    fake.state.inspirationError = 400_001
-    const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(200)
-    expect(result.message).toContain("签到成功，获得 200 积分")
-    // the upstream's own reason is passed through, not guessed
-    expect(result.message).toContain("灵感中心任务暂不可用")
-    // the second task was still pressed
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
-  })
-
-  test("a failing sign-in task does not block the inspiration credit", async () => {
+  test("a failing sign-in task is 'failed' with the upstream's reason", async () => {
     fake.state.signinError = 500_001
-    const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(200)
-    expect(result.message).toContain("签到失败")
-    expect(result.message).toContain("灵感中心已领取 200 积分")
-  })
-
-  test("both tasks failing is 'failed'", async () => {
-    fake.state.signinError = 500_001
-    fake.state.inspirationError = 400_001
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("failed")
     expect(result.credit).toBe(0)
     expect(result.message).toContain("签到失败")
-    expect(result.message).toContain("灵感中心任务暂不可用")
   })
 
-  test("an auth business code on the second task ends the check-in as expired", async () => {
-    fake.state.inspirationError = 410_000
+  test("an auth business code on the task ends the check-in as expired", async () => {
+    fake.state.signinError = 410_000
     await expect(plugin.auth.checkin(getAuth)).rejects.toThrow(/失效/)
     // the expired press stops there: nothing more is attempted
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("an expired sign-in says so", async () => {
@@ -429,11 +405,11 @@ describe("checkin activity reward", () => {
     expect(fake.state.userInfoCalls.length).toBe(0)
     expect(fake.state.lastUserInfoHeaders).toBeNull()
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400) // the activity payout never counts as credit
+    expect(result.credit).toBe(200) // the activity payout never counts as credit
     expect(result.message).toContain("活动奖励已到账 +10,000（每周限时激励）")
     expect(result.message).not.toContain("活动奖励未触发")
     // both tasks still run
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("no payout yet: user-info pays it, the read-back reports it and the cache drops", async () => {
@@ -444,7 +420,7 @@ describe("checkin activity reward", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.userInfoCalls.length).toBe(1)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("活动奖励已到账 +10,000（每周限时激励）")
     // live read before the trigger + one read-back after it
     expect(fake.state.ledgerCalls).toBe(3)
@@ -457,10 +433,10 @@ describe("checkin activity reward", () => {
     fake.state.userInfoCode = 500_001
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("签到成功，获得 200 积分")
     expect(result.message.endsWith("活动奖励未触发（登录未上报）")).toBe(true)
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
     // no read-back after a failed trigger
     expect(fake.state.ledgerCalls).toBe(1)
   })
@@ -469,10 +445,10 @@ describe("checkin activity reward", () => {
     fake.state.ledgerStatus = 500
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     // the login event is still attempted, the tasks still run
     expect(fake.state.userInfoCalls.length).toBe(1)
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
     // unknown is not 「未触发」: the activity segment is absent entirely
     expect(result.message).not.toContain("活动奖励")
   })
@@ -485,7 +461,7 @@ describe("checkin activity reward", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.userInfoCalls.length).toBe(0)
     expect(result.message).toContain("活动奖励已到账 +10,500（2 个活动）")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
   })
 })
 
@@ -922,13 +898,12 @@ describe("checkin card", () => {
   test("tasks already done + an unclaimed card: the card is claimed on top", async () => {
     cardOn()
     fake.state.signinDone = true
-    fake.state.inspirationDone = true
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
     expect(result.credit).toBe(300)
     expect(result.message).toContain("签到卡 +300")
     expect(pressed()).toEqual([])
-    expect(fake.state.cardCalls).toBe(1)
+    expect(fake.state.cardCalls).toBe(2) // the read plus the post-claim read-back
     expect(fake.state.claimCalls).toBe(1)
     // the claim carries a UUID-shaped idempotency key (the fake rejects others)
     expect(fake.state.claimRequestIds).toHaveLength(1)
@@ -939,11 +914,10 @@ describe("checkin card", () => {
     cardOn()
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(700) // 200 + 200 tasks + 300 card
+    expect(result.credit).toBe(500) // 200 task + 300 card
     expect(result.message).toContain("签到成功，获得 200 积分")
-    expect(result.message).toContain("灵感中心已领取 200 积分")
-    expect(result.message).toContain("签到卡 +300")
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+        expect(result.message).toContain("签到卡 +300")
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("a card already claimed today is not claimed again", async () => {
@@ -952,7 +926,7 @@ describe("checkin card", () => {
     expect(fake.state.cardCalls).toBe(1)
     expect(fake.state.claimCalls).toBe(0)
     expect(result.outcome).toBe("claimed") // the task segment decides
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("签到卡今日已领")
   })
 
@@ -961,7 +935,7 @@ describe("checkin card", () => {
     expect(fake.state.cardCalls).toBe(1)
     expect(fake.state.claimCalls).toBe(0)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).not.toContain("签到卡")
   })
 
@@ -970,9 +944,9 @@ describe("checkin card", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.claimCalls).toBe(0)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).not.toContain("签到卡")
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("a card read with a non-zero business code is unusable, not claimed", async () => {
@@ -980,7 +954,7 @@ describe("checkin card", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.claimCalls).toBe(0)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).not.toContain("签到卡")
   })
 
@@ -989,30 +963,36 @@ describe("checkin card", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.claimCalls).toBe(1)
     expect(result.outcome).toBe("claimed")
-    expect(result.credit).toBe(400)
+    expect(result.credit).toBe(200)
     expect(result.message).toContain("签到卡今日已领")
   })
 
-  test("claim code 650302 (processing) reads as done, no retry", async () => {
+  test("claim code 650302 (processing) reads as inactive, no retry", async () => {
     cardOn({ cardClaimCode: 650_302 })
     const result = await plugin.auth.checkin(getAuth)
     expect(fake.state.claimCalls).toBe(1)
-    expect(result.credit).toBe(400)
-    expect(result.message).toContain("签到卡今日已领")
+    // processing is pending, not done: no credit this round, the poll retries
+    expect(result.outcome).toBe("inactive")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("发放中")
   })
 
-  test("claim codes 650301 / 650303 read as ineligible, exactly one attempt", async () => {
-    for (const code of [650_301, 650_303]) {
-      fake.state.reset()
-      saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3 }
-      _internal.cardCache.clear()
-      cardOn({ cardClaimCode: code })
-      const result = await plugin.auth.checkin(getAuth)
-      expect(result.outcome).toBe("claimed") // the task segment still pays
-      expect(result.credit).toBe(400)
-      expect(result.message).toContain("签到卡不可领（")
-      expect(fake.state.claimCalls).toBe(1)
-    }
+  test("claim code 650301 (not eligible) reads as ineligible, exactly one attempt", async () => {
+    cardOn({ cardClaimCode: 650_301 })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed") // the task segment still pays
+    expect(result.credit).toBe(200)
+    expect(result.message).toContain("签到卡不可领（")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("claim code 650303 (identity unavailable) reads as failed, exactly one attempt", async () => {
+    cardOn({ cardClaimCode: 650_303 })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("签到卡：")
+    expect(fake.state.claimCalls).toBe(1)
   })
 
   test("claim code 410000 ends the check-in as expired", async () => {
@@ -1023,13 +1003,14 @@ describe("checkin card", () => {
     expect(pressed()).toEqual([])
   })
 
-  test("a claim that fails at the transport layer is reported, the tasks stand", async () => {
+  test("a claim that fails at the transport layer is reconciled, the tasks still press", async () => {
     cardOn({ cardClaimStatus: 500 })
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed") // the task segment decides
-    expect(result.credit).toBe(400)
+    // the read-back still shows an unclaimed card: the write never landed
+    expect(result.outcome).toBe("failed")
+    expect(result.credit).toBe(0)
     expect(result.message).toContain("签到卡：")
-    expect(pressed()).toEqual(["daily_signin", "daily_inspiration_center"])
+    expect(pressed()).toEqual(["daily_signin"])
   })
 
   test("an empty task list still claims the card instead of returning inactive", async () => {
@@ -1076,7 +1057,7 @@ describe("checkin card", () => {
     expect(h["x-harness-type"]).toBeUndefined()
     expect(h["x-client-type"]).toBeUndefined()
     expect(h["x-request-id"]).toMatch(UUID_SHAPE)
-    expect(h["x-version"]).toBe("2.5.3")
+    expect(h["x-version"]).toBe("2.6.0")
     expect(h["x-product"]).toBe("autoclaw")
     expect(h["x-lang"]).toBe("zh-CN")
     expect(h["x-channel"]).toBe("official")
@@ -1086,6 +1067,424 @@ describe("checkin card", () => {
       createHash("md5").update(`100003&${h["x-auth-timestamp"]}&38d2391985e2369a5fb8227d8e6cd5e5`).digest("hex"),
     )
   })
+
+  // ── stage B: the vendor's day must turn before the card is claimed ────────
+
+  test("a card whose biz_date is yesterday is never claimed (day not turned)", async () => {
+    cardOn({ cardBizDate: "2026-11-30" })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.credit).toBe(0)
+    expect(fake.state.claimCalls).toBe(0)
+    expect(result.message).toContain("尚未跨日")
+    expect(result.message).toContain("2026-11-30")
+  })
+
+  test("a day-not-turned card leaves the tasks unpressed", async () => {
+    cardOn({ cardBizDate: "2026-11-30" })
+    await plugin.auth.checkin(getAuth)
+    expect(pressed()).toEqual([])
+    expect(fake.state.taskListCalls).toBe(0)
+  })
+
+  test("the cross-day check wins over card_visible:false", async () => {
+    cardOn({ cardBizDate: "2026-11-30", cardVisible: false })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.message).toContain("尚未跨日")
+    expect(result.message).toContain("2026-11-30")
+    expect(fake.state.claimCalls).toBe(0)
+  })
+
+  test("a missing or malformed biz_date is an unusable read: no claim, card skipped", async () => {
+    for (const bad of ["2026/11/30", "abc", ""]) {
+      fake.state.reset()
+      saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3 }
+      _internal.cardCache.clear()
+      cardOn()
+      // the fake falls back to today for an empty cardBizDate, so stage the
+      // empty string through the read sequence instead
+      if (bad === "") fake.state.cardReadSequence = [{ status: "unclaimed", bizDate: "" }]
+      else fake.state.cardBizDate = bad
+      const result = await plugin.auth.checkin(getAuth)
+      expect(fake.state.claimCalls).toBe(0)
+      expect(result.message).not.toContain("签到卡")
+    }
+  })
+
+  test("a card dated today is claimed as before", async () => {
+    cardOn({ cardBizDate: _internal.beijingDayOf() })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(fake.state.claimCalls).toBe(1)
+    expect(result.credit).toBe(500)
+  })
+
+  test("a card dated tomorrow is still claimed: only earlier days are blocked", async () => {
+    const tomorrow = new Date(Date.parse(`${_internal.beijingDayOf()}T00:00:00Z`) + 86400e3).toISOString().slice(0, 10)
+    cardOn({ cardBizDate: tomorrow })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("the card request looks like the 2.6 desktop client", async () => {
+    cardOn()
+    await plugin.auth.checkin(getAuth)
+    const h = fake.state.lastCardHeaders
+    expect(h["x-version"]).toBe("2.6.0")
+    expect(h["user-agent"]).toContain("zwork/2.6.0")
+    expect(h["user-agent"]).toContain("Chrome/152.0.7977.130")
+    expect(h["x-trace-id"]).toMatch(UUID_SHAPE)
+    expect(h["x-request-id"]).toMatch(UUID_SHAPE)
+    expect(h["x-trace-id"]).not.toBe(h["x-request-id"])
+    expect(h["x-harness-type"]).toBeUndefined()
+    expect(h["x-client-type"]).toBeUndefined()
+    expect(h["x-tm"]).toBe("win")
+  })
+
+  test("the card signature is recomputable from the appid, timestamp and key", async () => {
+    cardOn()
+    await plugin.auth.checkin(getAuth)
+    const h = fake.state.lastCardHeaders
+    expect(h["x-auth-sign"]).toBe(
+      createHash("md5").update(`100003&${h["x-auth-timestamp"]}&38d2391985e2369a5fb8227d8e6cd5e5`).digest("hex"),
+    )
+  })
+
+  // ── stage C: read the card back after a claim, honest partial/replay, streak ──
+
+  test("a success claim is confirmed by the read-back, whose amount wins", async () => {
+    // the write reports 300, the card then reads 400: the card is the truth
+    cardOn({ cardDailyAmount: 400, cardClaimItems: [{ amount: 300, status: "success", replayed: false }] })
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(400)
+    expect(result.message).toContain("签到卡 +400")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("a read-back still unclaimed is retried once after 800ms", async () => {
+    cardOn()
+    fake.state.cardReadSequence = ["unclaimed", "unclaimed", "claimed"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(fake.state.cardCalls).toBe(3) // read + first read-back + retried read-back
+  })
+
+  test("a read-back unclaimed twice fails the claim instead of inventing a credit", async () => {
+    cardOn()
+    fake.state.cardReadSequence = ["unclaimed", "unclaimed", "unclaimed"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("复核卡片仍为未领取")
+  })
+
+  test("a read-back processing is pending (inactive), never done", async () => {
+    cardOn()
+    fake.state.cardReadSequence = ["unclaimed", "processing"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("发放中")
+  })
+
+  test("partial_success is failed, states the landed part and never credits it", async () => {
+    cardOn({ cardClaimResult: "partial_success", cardClaimItems: [{ amount: 100, status: "success", replayed: false }] })
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("部分到账")
+    expect(result.message).toContain("100")
+    expect(result.credit).not.toBe(100)
+    expect(result.credit).toBe(0)
+  })
+
+  test("a claim whose items are all replayed is done, with no fresh +N", async () => {
+    cardOn({ cardClaimItems: [{ amount: 300, status: "success", replayed: true }] })
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBe(0)
+    expect(result.message).not.toContain("+300")
+    expect(result.message).not.toContain("签到卡 +")
+  })
+
+  test("a claim with no response is reconciled by reading the card back", async () => {
+    cardOn({ cardClaimDrop: true })
+    fake.state.cardReadSequence = ["unclaimed", "claimed"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("a lost claim that reads back processing is inactive", async () => {
+    cardOn({ cardClaimDrop: true })
+    fake.state.cardReadSequence = ["unclaimed", "processing"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.message).toContain("发放中")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("a lost claim that reads back unclaimed is failed", async () => {
+    cardOn({ cardClaimDrop: true })
+    fake.state.cardReadSequence = ["unclaimed", "unclaimed"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("a malformed claim body is reconciled by reading the card back", async () => {
+    cardOn({ cardClaimResult: "invalid" })
+    fake.state.cardReadSequence = ["unclaimed", "claimed"]
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("the claim business codes keep their verdicts", async () => {
+    const cases = [
+      { code: 650_304, outcome: "done", message: "签到卡今日已领" },
+      { code: 650_302, outcome: "inactive", message: "发放中" },
+      { code: 650_301, outcome: "done", message: "签到卡不可领（" },
+      { code: 650_303, outcome: "failed", message: "签到卡：" },
+    ]
+    for (const c of cases) {
+      fake.state.reset()
+      saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3 }
+      _internal.cardCache.clear()
+      fake.state.signinDone = true // the task is settled so the card alone decides
+      cardOn({ cardClaimCode: c.code })
+      const result = await plugin.auth.checkin(getAuth)
+      expect(result.outcome).toBe(c.outcome)
+      expect(result.message).toContain(c.message)
+      expect(fake.state.claimCalls).toBe(1)
+    }
+    // 410000 is an auth failure, thrown as expired before any other verdict
+    fake.state.reset()
+    saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3 }
+    _internal.cardCache.clear()
+    cardOn({ cardClaimCode: 410_000 })
+    await expect(plugin.auth.checkin(getAuth)).rejects.toMatchObject({ signIn: "expired" })
+  })
+
+  test("a 401 while reading the card ends the whole check-in as expired", async () => {
+    fake.state.cardReadStatus = 401
+    await expect(plugin.auth.checkin(getAuth)).rejects.toMatchObject({ signIn: "expired" })
+    expect(fake.state.taskListCalls).toBe(0)
+    expect(fake.state.claimCalls).toBe(0)
+  })
+
+  test("current_streak_days (2.6) shows the streak", async () => {
+    cardOn({ cardStreak: { current_streak_days: 3 } })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.message).toContain("3 天")
+    expect(result.message).toContain("连签 3 天")
+  })
+
+  test("projected_current_streak_days is used when current is missing", async () => {
+    cardOn({ cardStreak: { projected_current_streak_days: 2 } })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.message).toContain("2 天")
+  })
+
+  test("the legacy days field still shows the streak", async () => {
+    cardOn({ cardStreak: { days: 5 } })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.message).toContain("5 天")
+  })
+
+  test("a missing or zero streak shows no streak at all", async () => {
+    cardOn({ cardStreak: { current_streak_days: 0 } })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.message).not.toContain("连签")
+    expect(result.message).not.toContain("天")
+  })
+})
+
+// ── stage D: the one-shot credit check ──────────────────────────────────────
+//
+// A claim is only reported as `claimed` once the wallet balance or the income
+// ledger actually moved. The fake stages both reads as call sequences:
+// `incomeSequence[0]` is the pre-claim snapshot, `incomeSequence[1]` the
+// post-claim read; `walletSequence` behaves the same for the balance.
+describe("checkin credit check", () => {
+  const pressed = () => fake.state.taskCalls.map((c) => c.task_id)
+  const today = () => _internal.beijingDayOf()
+
+  // a non-campaign income row (the daily sign-in credit shape)
+  let incomeSeq = 0
+  const incomeEntry = (over = {}) => ({
+    id: `income-${over.id ?? ++incomeSeq}`,
+    wallet_id: "w-income",
+    mutation_type: "credit",
+    amount: 300,
+    description: "每日签到奖励",
+    occurred_at: new Date(Date.now() + 8 * 3600e3).toISOString().replace(/\.\d+Z$/, "+08:00"),
+    wallet_expires_at: "2027-01-01T00:00:00+08:00",
+    metadata: { grant_date: today() },
+    ...over,
+  })
+
+  // a scenario loop needs a clean fake and a fresh sign-in between runs
+  const resetScenario = () => {
+    fake.state.reset()
+    saved = { type: "oauth", access: fake.state.access, refresh: fake.state.refresh, deviceId: fake.state.deviceId, expires: Date.now() + 3600e3 }
+    _internal.cardCache.clear()
+    _internal.campaignCache.clear()
+  }
+
+  test("21: a new non-campaign ledger row confirms the credit", async () => {
+    cardOn()
+    fake.state.signinDone = true // the card alone is claimed this round
+    fake.state.incomeSequence = [[], [incomeEntry({ id: "signin-21", amount: 300 })]]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.message).toContain("已核对积分到账 +300")
+    // the snapshot and the after read are exactly two income reads
+    expect(fake.state.incomeLedgerCalls).toBe(2)
+    expect(pressed()).toEqual([])
+  })
+
+  test("22: an unchanged ledger but a +300 balance still confirms (balance fallback)", async () => {
+    cardOn()
+    fake.state.signinDone = true
+    fake.state.incomeSequence = [[], []] // no ledger gain
+    fake.state.walletSequence = [12700, 13000] // the balance rose by 300
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(result.message).toContain("已核对积分到账 +300")
+    expect(fake.state.walletCalls).toBe(2)
+  })
+
+  test("23: both readable with no new row is not observed: never claimed", async () => {
+    cardOn()
+    fake.state.signinDone = true
+    // a non-empty, identical ledger both times so the read is conclusive
+    fake.state.incomeSequence = [
+      [incomeEntry({ id: "history-23" })],
+      [incomeEntry({ id: "history-23" })],
+    ]
+    fake.state.walletSequence = [12700, 12700]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).not.toBe("claimed")
+    expect(result.outcome).toBe("failed")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("均未见新增积分")
+  })
+
+  test("24: both reads failing keeps the outcome and adds the fallback note", async () => {
+    cardOn()
+    fake.state.signinDone = true
+    fake.state.walletStatus = 500
+    fake.state.incomeStatus = 500
+    const result = await plugin.auth.checkin(getAuth)
+    // the check could not run: the claim stands, with a caveat
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(result.message).toContain("复核暂不可用")
+    expect(result.message).toContain("请以官方余额为准")
+  })
+
+  test("25: activity rewards are excluded from the sign-in gain", async () => {
+    cardOn()
+    fake.state.signinDone = true
+    fake.state.incomeSequence = [
+      [],
+      [
+        incomeEntry({ id: "active-25", amount: 5000, metadata: { event_type: "autoclaw_user_active_20261207", grant_date: today() } }),
+        incomeEntry({ id: "perks-25", amount: 4000, metadata: { event_type: "autoclaw_weekly_perks_20261207", grant_date: today() } }),
+      ],
+    ]
+    const result = await plugin.auth.checkin(getAuth)
+    // the only new rows are campaign payouts: the sign-in gain stays 0
+    expect(result.outcome).not.toBe("claimed")
+    expect(result.message).not.toContain("已核对积分到账")
+    expect(result.message).not.toContain("+5000")
+    expect(result.message).not.toContain("+9000")
+    expect(result.message).toContain("均未见新增积分")
+  })
+
+  test("26: duplicate fingerprints are consumed by count, not compared as a set", async () => {
+    cardOn()
+    fake.state.signinDone = true
+    // two identical rows before, three after: exactly one is new
+    fake.state.incomeSequence = [
+      [incomeEntry({ id: "dup-26" }), incomeEntry({ id: "dup-26" })],
+      [incomeEntry({ id: "dup-26" }), incomeEntry({ id: "dup-26" }), incomeEntry({ id: "dup-26" })],
+    ]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    // one new row (300), never zero (set diff) and never 600 (two new rows)
+    expect(result.message).toContain("已核对积分到账 +300")
+    expect(result.message).not.toContain("+600")
+    expect(result.credit).toBe(300)
+  })
+
+  test("27: done / inactive days pay for no credit read at all", async () => {
+    // done: the card is already claimed and the task is settled
+    cardOn({ cardStatus: "claimed", cardClaimable: 0 })
+    fake.state.signinDone = true
+    const done = await plugin.auth.checkin(getAuth)
+    expect(done.outcome).toBe("done")
+    expect(fake.state.incomeLedgerCalls).toBe(0)
+    expect(fake.state.walletCalls).toBe(0)
+
+    // inactive: nothing is pressed and the card is hidden
+    resetScenario()
+    fake.state.taskListMode = "empty"
+    const inactive = await plugin.auth.checkin(getAuth)
+    expect(inactive.outcome).toBe("inactive")
+    expect(fake.state.incomeLedgerCalls).toBe(0)
+    expect(fake.state.walletCalls).toBe(0)
+  })
+
+  test("28: the credit-check reads never pollute usage()'s activity window", async () => {
+    // a campaign payout so the activity window exists and has a known shape
+    fake.state.campaignEntries = [
+      {
+        wallet_id: "w-campaign",
+        wallet_scope: "campaign",
+        mutation_type: "credit",
+        amount: 10000,
+        occurred_at: new Date(Date.now() + 8 * 3600e3).toISOString().replace(/\.\d+Z$/, "+08:00"),
+        wallet_expires_at: "2027-01-01T00:00:00+08:00",
+        metadata: { event_type: "autoclaw_user_active_20261207", grant_date: today(), description: "每周限时激励" },
+      },
+    ]
+    cardOn()
+    fake.state.signinDone = true
+    fake.state.incomeSequence = [[], [incomeEntry({ id: "signin-28", amount: 300 })]]
+
+    const checkin = await plugin.auth.checkin(getAuth)
+    expect(checkin.outcome).toBe("claimed")
+    expect(checkin.message).toContain("已核对积分到账 +300")
+
+    const usage = await plugin.auth.usage(getAuth)
+    // the window set and order stay exactly as before
+    expect(usage.windows.map((w) => w.name)).toEqual(["每日签到", "积分余额", "活动积分", "网页版快捷登录"])
+    const activity = usage.windows.find((w) => w.name === "活动积分")
+    // the campaign window reflects the campaign ledger only — never the +300
+    // income row the credit check read
+    expect(activity.display).toContain("已领 10,000")
+    expect(activity.display).not.toContain("10,300")
+    expect(activity.display).not.toContain("10300")
+    // the sign-in row is the normal desktop day (task 200 + card 300)
+    expect(usage.windows.find((w) => w.name === "每日签到").display).toBe("今日已签 ✓ +500")
+  })
 })
 
 describe("checkin card protocol", () => {
@@ -1093,6 +1492,7 @@ describe("checkin card protocol", () => {
     cardOn()
     const card = await _internal.readCheckinCard(fake.state.access)
     expect(card.bizDate).toBe(_internal.beijingDayOf())
+    expect(card.dayNotTurned).toBe(false)
     expect(card.visible).toBe(true)
     expect(card.status).toBe("unclaimed")
     expect(card.claimable).toBe(300)
@@ -1106,6 +1506,7 @@ describe("checkin card protocol", () => {
       "claimable",
       "claimed",
       "dailyAmount",
+      "dayNotTurned",
       "expiresAt",
       "status",
       "streakDays",
@@ -1125,7 +1526,7 @@ describe("checkin card protocol", () => {
   test("claimCheckinCard reports the amount and flips the card's state", async () => {
     cardOn()
     const verdict = await _internal.claimCheckinCard(fake.state.access, "3f7a1c2e-1b2c-4d5e-8f90-1234567890ab")
-    expect(verdict).toEqual({ kind: "claimed", amount: 300 })
+    expect(verdict).toEqual({ kind: "claimed", amount: 300, serverVerified: true })
     const after = await _internal.readCheckinCard(fake.state.access)
     expect(after.status).toBe("claimed")
     expect(after.claimable).toBe(0)
@@ -1146,7 +1547,7 @@ describe("checkin card protocol", () => {
 
   test("the card headers are the client's set", () => {
     const h = _internal.checkinCardHeaders("tok")
-    expect(h["X-Version"]).toBe("2.5.3")
+    expect(h["X-Version"]).toBe("2.6.0")
     expect(h["X-Request-ID"]).toMatch(UUID_SHAPE)
     expect(h.Accept).toBe("application/json")
     expect(h.authorization).toBe("Bearer tok")
@@ -1162,7 +1563,6 @@ describe("checkin card in usage", () => {
   test("a claimed card joins the task reward: 今日已签 ✓ +500", async () => {
     cardOn({ cardStatus: "claimed", cardClaimable: 0 })
     fake.state.signinDone = true
-    fake.state.inspirationDone = true
     const usage = await plugin.auth.usage(getAuth)
     expect(signinWindow(usage).display).toBe("今日已签 ✓ +500")
     expect(fake.state.walletCalls).toBe(1)
@@ -1197,7 +1597,7 @@ describe("checkin card in usage", () => {
     await plugin.auth.checkin(getAuth) // claims the card
     expect(fake.state.claimCalls).toBe(1)
     const after = await plugin.auth.usage(getAuth)
-    expect(fake.state.cardCalls).toBe(3) // the claim cleared the cache
+    expect(fake.state.cardCalls).toBe(4) // read + post-claim read-back + the cleared cache
     expect(signinWindow(after).display).toBe("今日已签 ✓ +500")
   })
 })
