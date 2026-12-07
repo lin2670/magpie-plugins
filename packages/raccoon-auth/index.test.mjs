@@ -44,8 +44,8 @@ afterAll(() => {
 // host process would see it
 beforeEach(async () => {
   fake.state.reset()
-  // the risk-control park is process-wide (an account is restricted no matter
-  // which instance asks), so every test starts with a clean slate
+  // park, slow-start and throttle state is per account and lives in-process,
+  // so every test starts with a clean slate, as a fresh process would
   _internal.resetRiskControl()
   // permits ride with response bodies; tests that only check the status never
   // drain them, so each test starts with a free gate
@@ -504,6 +504,260 @@ describe("risk control", () => {
       body: JSON.stringify({ model: "sn-test-1", messages: [] }),
     })
     expect(second.status).toBe(200)
+  })
+})
+
+describe("local throttle", () => {
+  const chat = async (loader, body = { model: "sn-test-1", messages: [] }) => {
+    const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    })
+    const text = await res.text().catch(() => "")
+    return { status: res.status, text }
+  }
+
+  test("a park on one account does not silence another account", async () => {
+    const aiden = {
+      type: "oauth",
+      access: "access-1",
+      refresh: "refresh-1",
+      expires: Date.now() + 3600e3,
+      accountId: "RaccoonAiden",
+      userId: "ua",
+      name: "RaccoonAiden",
+      deviceBound: true,
+      deviceId: _internal.deriveDeviceId("ua"),
+    }
+    const andrew = {
+      ...aiden,
+      accountId: "RaccoonAndrew",
+      userId: "ub",
+      name: "RaccoonAndrew",
+      deviceId: _internal.deriveDeviceId("ub"),
+    }
+    const loaderA = await plugin.auth.loader(async () => aiden)
+    const loaderB = await plugin.auth.loader(async () => andrew)
+
+    fake.state.riskCode = 200109
+    const blocked = await chat(loaderA)
+    expect(blocked.status).toBe(429)
+    expect(blocked.text).toContain("200109")
+
+    // the other account was never restricted and still reaches upstream
+    fake.state.riskCode = 0
+    const before = fake.state.requestCount
+    const ok = await chat(loaderB)
+    expect(ok.status).toBe(200)
+    expect(fake.state.requestCount - before).toBe(1)
+    expect(_internal.parkedWindow(aiden)).toBeTruthy()
+    expect(_internal.parkedWindow(andrew)).toBeNull()
+
+    // and the parked account stays parked on its own
+    const still = await chat(loaderA)
+    expect(still.status).toBe(429)
+    expect(fake.state.requestCount - before).toBe(1)
+  })
+
+  test("rate windows are per account too", async () => {
+    process.env.RACCOON_MAX_PER_5MIN = "1"
+    process.env.RACCOON_MAX_PER_30MIN = "100"
+    try {
+      const base = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, deviceBound: true }
+      const a = { ...base, accountId: "RateA", userId: "ra", deviceId: _internal.deriveDeviceId("ra") }
+      const b = { ...base, accountId: "RateB", userId: "rb", deviceId: _internal.deriveDeviceId("rb") }
+      const loaderA = await plugin.auth.loader(async () => a)
+      const loaderB = await plugin.auth.loader(async () => b)
+      expect((await chat(loaderA)).status).toBe(200)
+      expect((await chat(loaderA)).status).toBe(429)
+      // B has its own empty window and is not affected by A's cap
+      expect((await chat(loaderB)).status).toBe(200)
+    } finally {
+      delete process.env.RACCOON_MAX_PER_5MIN
+      delete process.env.RACCOON_MAX_PER_30MIN
+    }
+  })
+
+  test("the 5-minute rate limit rejects locally, never counts, and clears with the window", async () => {
+    process.env.RACCOON_MAX_PER_5MIN = "2"
+    process.env.RACCOON_MAX_PER_30MIN = "1000"
+    try {
+      saved = { ...saved, deviceBound: true, deviceId: _internal.deriveDeviceId("u1") }
+      const loader = await plugin.auth.loader(getAuth)
+      expect((await chat(loader)).status).toBe(200)
+      expect((await chat(loader)).status).toBe(200)
+
+      const rejected = await chat(loader)
+      expect(rejected.status).toBe(429)
+      expect(rejected.text).toContain("本地节流")
+      expect(rejected.text).toContain("5 分钟内已调用 3 次（上限 2）")
+      expect(rejected.text).toContain("秒后重试")
+      // nothing left the process, and the rejected call did not enter the window
+      expect(fake.state.chatCalls.length).toBe(2)
+      expect(_internal.throttleSnapshot(saved).calls.length).toBe(2)
+
+      // past the 5-minute window the account is admitted again
+      _internal.advanceThrottleForTest(5 * 60e3 + 1)
+      expect((await chat(loader)).status).toBe(200)
+    } finally {
+      delete process.env.RACCOON_MAX_PER_5MIN
+      delete process.env.RACCOON_MAX_PER_30MIN
+    }
+  })
+
+  test("the 30-minute rate limit rejects locally and clears with the window", async () => {
+    process.env.RACCOON_MAX_PER_5MIN = "1000"
+    process.env.RACCOON_MAX_PER_30MIN = "1"
+    try {
+      saved = { ...saved, deviceBound: true, deviceId: _internal.deriveDeviceId("u1") }
+      const loader = await plugin.auth.loader(getAuth)
+      expect((await chat(loader)).status).toBe(200)
+
+      const rejected = await chat(loader)
+      expect(rejected.status).toBe(429)
+      expect(rejected.text).toContain("30 分钟内已调用 2 次（上限 1）")
+      expect(fake.state.chatCalls.length).toBe(1)
+      expect(_internal.throttleSnapshot(saved).calls.length).toBe(1)
+
+      _internal.advanceThrottleForTest(30 * 60e3 + 1)
+      expect((await chat(loader)).status).toBe(200)
+    } finally {
+      delete process.env.RACCOON_MAX_PER_5MIN
+      delete process.env.RACCOON_MAX_PER_30MIN
+    }
+  })
+
+  test("the prompt-token budget rejects locally and the rejected request is not counted", async () => {
+    const body = { model: "sn-test-1", messages: [{ role: "user", content: "x".repeat(120) }] }
+    const estimate = _internal.estimateTokens(JSON.stringify(body))
+    process.env.RACCOON_TPM_1MIN = String(estimate + 1)
+    process.env.RACCOON_TPM_5MIN = "100000000"
+    process.env.RACCOON_TPM_DAILY = "100000000"
+    try {
+      saved = { ...saved, deviceBound: true, deviceId: _internal.deriveDeviceId("u1") }
+      const loader = await plugin.auth.loader(getAuth)
+      expect((await chat(loader, body)).status).toBe(200)
+
+      const rejected = await chat(loader, body)
+      expect(rejected.status).toBe(429)
+      expect(rejected.text).toContain("token 预算不足")
+      expect(rejected.text).toContain("1 分钟")
+      expect(fake.state.chatCalls.length).toBe(1)
+      // the rejected request spent no token and no call slot
+      const snap = _internal.throttleSnapshot(saved)
+      expect(snap.calls.length).toBe(1)
+      expect(snap.tokens.length).toBe(1)
+      expect(snap.tokens[0].tokens).toBe(estimate)
+
+      // once the first prompt leaves the 1-minute window, the same call fits
+      _internal.advanceThrottleForTest(61e3)
+      expect((await chat(loader, body)).status).toBe(200)
+    } finally {
+      delete process.env.RACCOON_TPM_1MIN
+      delete process.env.RACCOON_TPM_5MIN
+      delete process.env.RACCOON_TPM_DAILY
+    }
+  })
+
+  test("a just-unbanned account runs on a quarter of every threshold", async () => {
+    saved = {
+      ...saved,
+      deviceBound: true,
+      deviceId: _internal.deriveDeviceId("u1"),
+      // the cooldown has passed but the record still carries it: the marker
+      // that this account just came back
+      restrictedUntil: Date.now() - 1000,
+      restrictedCode: 200109,
+    }
+    const loader = await plugin.auth.loader(getAuth)
+    const first = await chat(loader)
+    expect(first.status).toBe(200)
+    // the spent park is cleared and replaced by a 4-hour slow-start window
+    expect(saved.restrictedUntil).toBeUndefined()
+    expect(saved.restrictedCode).toBeUndefined()
+    expect(saved.slowUntil).toBeGreaterThan(Date.now() + 3 * 3600e3)
+
+    const limits = _internal.throttleLimits(_internal.accountKey(saved))
+    expect(limits).toEqual({ per5: 10, per30: 30, tpm1: 250_000, tpm5: 1_000_000, tpmDaily: 5_000_000 })
+
+    // 10 calls fit in the slow 5-minute window, the 11th does not
+    for (let i = 0; i < 9; i++) expect((await chat(loader)).status).toBe(200)
+    const rejected = await chat(loader)
+    expect(rejected.status).toBe(429)
+    expect(rejected.text).toContain("5 分钟内已调用 11 次（上限 10）")
+  })
+
+  test("an expired slow-start window is back to the normal thresholds", () => {
+    const account = { accountId: "slow-over", slowUntil: Date.now() - 1000 }
+    expect(_internal.adoptPark(account)).toBe(false)
+    expect(_internal.throttleLimits(_internal.accountKey(account)).per5).toBe(40)
+  })
+
+  test("a long-expired park record does not throttle a healthy account", () => {
+    // RaccoonNatalie still carried a 2026-12-02 restrictedUntil on 2026-12-07;
+    // treating that as "just unbanned" would slow a healthy account for 4h
+    const stale = {
+      type: "oauth",
+      accountId: "stale-park",
+      access: "access-1",
+      restrictedUntil: Date.now() - 5 * 86_400e3,
+      restrictedCode: 200109,
+    }
+    expect(_internal.adoptPark(stale)).toBe(false)
+    expect(_internal.throttleLimits(_internal.accountKey(stale)).per5).toBe(40)
+    expect(saved.slowUntil).toBeUndefined()
+  })
+
+  test("RACCOON_SLOW_START_MS sizes the observation window", () => {
+    process.env.RACCOON_SLOW_START_MS = "2000"
+    try {
+      const account = {
+        type: "oauth",
+        accountId: "slow-env",
+        access: "access-1",
+        restrictedUntil: Date.now() - 1,
+        restrictedCode: 200109,
+      }
+      expect(_internal.adoptPark(account)).toBe(false)
+      expect(saved.slowUntil).toBeGreaterThan(Date.now() + 500)
+      expect(saved.slowUntil).toBeLessThan(Date.now() + 5000)
+      expect(saved.restrictedUntil).toBeUndefined()
+    } finally {
+      delete process.env.RACCOON_SLOW_START_MS
+    }
+  })
+
+  test("defaults and env overrides", () => {
+    const key = _internal.accountKey({ accountId: "limits-test" })
+    expect(_internal.throttleLimits(key)).toEqual({
+      per5: 40,
+      per30: 120,
+      tpm1: 1_000_000,
+      tpm5: 4_000_000,
+      tpmDaily: 20_000_000,
+    })
+    process.env.RACCOON_MAX_PER_5MIN = "8"
+    process.env.RACCOON_MAX_PER_30MIN = "64"
+    process.env.RACCOON_TPM_1MIN = "1000"
+    process.env.RACCOON_TPM_5MIN = "4000"
+    process.env.RACCOON_TPM_DAILY = "20000"
+    try {
+      expect(_internal.throttleLimits(key)).toEqual({ per5: 8, per30: 64, tpm1: 1000, tpm5: 4000, tpmDaily: 20000 })
+    } finally {
+      delete process.env.RACCOON_MAX_PER_5MIN
+      delete process.env.RACCOON_MAX_PER_30MIN
+      delete process.env.RACCOON_TPM_1MIN
+      delete process.env.RACCOON_TPM_5MIN
+      delete process.env.RACCOON_TPM_DAILY
+    }
+  })
+
+  test("without an auth object the account key falls back to the token hash", () => {
+    const token = "rxktbv-azqow-4"
+    _internal.parkForTest(200109, null, token)
+    expect(_internal.parkedWindow(null, token)).toBeTruthy()
+    expect(_internal.parkedWindow(null, "another-token")).toBeNull()
+    expect(_internal.accountKey(null, token)).not.toBe(_internal.accountKey(null, "another-token"))
   })
 })
 

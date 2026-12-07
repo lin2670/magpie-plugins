@@ -274,10 +274,26 @@ const RISK_CONTROL_PHRASES = ["存在异常调用", "检测到异常调用", "�
 // 200109 says "几小时" with no Retry-After, so the floor is 4h; 200108's bans
 // were all inside 24h (n=36, median 388min), so 12h
 const RISK_CONTROL_COOLDOWN_MS = { 200108: 12 * 3600e3, 200109: 4 * 3600e3 }
-// shared by every plugin instance in the process: a restricted account is
-// restricted no matter which instance asks
-let restrictedUntil = 0
-let restrictedCode = 0
+// Park state is keyed by ACCOUNT, never shared across the process: a ban on
+// Aiden used to silence Andrew and Natalie too, because one module-level
+// "restricted" flag answered every account. The key must also be stable across
+// processes (a later process adopts the park from the account record), so the
+// account's own id wins, then its user id, then the token's `sub`, and only as
+// a last resort the access token's hash.
+const parkStates = new Map() // accountKey → { until, code }
+const slowStates = new Map() // accountKey → slowUntil (ms)
+
+function accountKey(auth, token = "") {
+  const a = auth && typeof auth === "object" ? auth : null
+  const accountId = String(a?.accountId ?? "").trim()
+  if (accountId) return `account:${accountId}`
+  const userId = String(a?.userId ?? "").trim()
+  if (userId) return `user:${userId}`
+  const sub = jwtSub(a?.access ?? token)
+  if (sub) return `sub:${sub}`
+  // no identity claim at all: the opaque token still names one account
+  return `token:${createHash("sha256").update(stripBearer(a?.access ?? token)).digest("hex").slice(0, 16)}`
+}
 
 // a body's business code, as the vendor writes it ({"code":200109} or
 // {"error":{"code":"200109"}}); -1 when it carries none
@@ -304,32 +320,230 @@ function riskControl(text, status, phrases = true) {
 // would be forgotten between invocations and every command would probe the
 // banned account again — exactly the retry storm that escalates a 429.
 let parkPersister = null
+// the slow-start window is written back the same way (see adoptPark)
+let slowPersister = null
 
-// parkAccount(code, auth) parks the account and, when an auth snapshot is at
+// parkAccount(code, auth) parks ONE account and, when an auth snapshot is at
 // hand, writes the window back so the next process honours it too
-function parkAccount(code, auth) {
-  restrictedCode = code
-  restrictedUntil = Date.now() + (RISK_CONTROL_COOLDOWN_MS[code] ?? RISK_CONTROL_COOLDOWN_MS[200109])
-  if (parkPersister && auth?.type === "oauth") parkPersister(auth, restrictedUntil, restrictedCode).catch(() => {})
+function parkAccount(code, auth, token = "") {
+  const until = Date.now() + (RISK_CONTROL_COOLDOWN_MS[code] ?? RISK_CONTROL_COOLDOWN_MS[200109])
+  const key = accountKey(auth, token)
+  parkStates.set(key, { until, code })
+  // a new ban supersedes whatever slow-start window was open: its own window
+  // opens a fresh one when it expires
+  slowStates.delete(key)
+  if (parkPersister && auth?.type === "oauth") parkPersister(auth, until, code).catch(() => {})
+}
+
+// A ban that just expired is not a clean slate: the vendor watched a freshly
+// unbanned account and a burst right after the window is what re-flags it. The
+// record still carrying `restrictedUntil` is the marker that the cooldown just
+// ended, so adoptPark swaps it for a `slowUntil` window, during which every
+// throttle threshold is divided by four.
+const SLOW_START_FACTOR = 4
+const DEFAULT_SLOW_START_MS = 4 * 3600e3
+// a park older than this is history, not a fresh unban: it must not arm the
+// slow-start window (see adoptPark)
+const SLOW_START_ARM_MS = 24 * 3600e3
+
+const positiveEnv = (name, fallback) => {
+  const n = toInt(process.env[name])
+  return n != null && n > 0 ? n : fallback
+}
+
+function slowStartMs() {
+  return positiveEnv("RACCOON_SLOW_START_MS", DEFAULT_SLOW_START_MS)
+}
+
+function enterSlowStart(a, key, now) {
+  const until = now + slowStartMs()
+  slowStates.set(key, until)
+  if (!slowPersister || a?.type !== "oauth") return
+  const next = { ...a, slowUntil: until }
+  delete next.restrictedUntil
+  delete next.restrictedCode
+  slowPersister(next).catch(() => {})
 }
 
 // adopt a park the account already carries (set by an earlier process)
 function adoptPark(a) {
-  if (typeof a?.restrictedUntil === "number" && a.restrictedUntil > Date.now()) {
-    restrictedUntil = a.restrictedUntil
-    restrictedCode = toInt(a.restrictedCode) ?? 200109
+  if (!a || typeof a !== "object") return false
+  const key = accountKey(a)
+  const now = Date.now()
+  // a park set earlier in this process needs no record to be adopted; once it
+  // expires the slow-start window opens here too (the record path below does
+  // the same for a park an earlier process left behind)
+  const state = parkStates.get(key)
+  if (state) {
+    if (state.until > now) return true
+    parkStates.delete(key)
+    if (!(slowStates.get(key) > now)) enterSlowStart(a, key, now)
+    return false
+  }
+  const until = typeof a.restrictedUntil === "number" ? a.restrictedUntil : 0
+  if (until > now) {
+    parkStates.set(key, { until, code: toInt(a.restrictedCode) ?? 200109 })
     return true
   }
+  if (until > 0) {
+    // the ban is over but the record still says so: open the slow-start window
+    // once (a second adopt in the same process must not rewrite it). Only a
+    // ban that ended RECENTLY arms it — records carry the field long after the
+    // fact (RaccoonNatalie still held a 2026-12-02 value on 2026-12-07), and a
+    // stale one must not throttle a healthy account for four hours.
+    const freshly = now - until <= SLOW_START_ARM_MS
+    if (freshly && !(slowStates.get(key) > now)) enterSlowStart(a, key, now)
+    return false
+  }
+  const slowUntil = toInt(a.slowUntil) ?? 0
+  if (slowUntil > now) slowStates.set(key, slowUntil)
   return false
 }
 
-function riskMessage() {
-  const left = Math.max(1, Math.ceil((restrictedUntil - Date.now()) / 60e3))
+// the active park of one account; works both from the in-process map and
+// straight off a record a later process has not adopted yet
+function parkedWindow(auth, token = "") {
+  const now = Date.now()
+  const key = accountKey(auth, token)
+  const state = parkStates.get(key)
+  if (state && state.until > now) return state
+  const persisted = typeof auth?.restrictedUntil === "number" ? auth.restrictedUntil : 0
+  if (persisted > now) return { until: persisted, code: toInt(auth.restrictedCode) ?? 200109 }
+  return null
+}
+
+function riskMessage(auth = null, token = "") {
+  const win = parkedWindow(auth, token)
+  const until = win?.until ?? Date.now() + RISK_CONTROL_COOLDOWN_MS[200109]
+  const code = win?.code ?? 200109
+  const left = Math.max(1, Math.ceil((until - Date.now()) / 60e3))
   const span = left >= 60 ? `${Math.ceil(left / 60)} 小时` : `${left} 分钟`
   return (
-    `小浣熊账号被上游风控限制（${restrictedCode}：检测到异常调用或非官方客户端访问），` +
+    `小浣熊账号被上游风控限制（${code}：检测到异常调用或非官方客户端访问），` +
     `预计 ${span} 后自动解除。期间不重试——重试会被记成新的异常调用并延长封禁。`
   )
+}
+
+// ── local throttle (per-account rate + prompt-token budgets) ────────────────
+// Measured 2026-12-07: RaccoonAiden hit 200109 after 208 requests in 33 min
+// (196 in a 30-min window, 68 in 5 min). Historical safe values are ≤48 per
+// 5 min and ≤146 per 30 min; token volume was NOT a factor (1.85M prompt
+// tokens in one minute and 364 requests in a day both stayed safe). The gates
+// below sit under those numbers and are checked BEFORE anything leaves the
+// process: a local 429 is cheaper than one more abnormal call. They apply to
+// model calls only — points, catalog and sign-in endpoints are read-only and
+// must keep working while chat is throttled.
+const DEFAULT_MAX_PER_5MIN = 40
+const DEFAULT_MAX_PER_30MIN = 120
+// prompt tokens are estimated from the body (ceil(chars/3)), never from usage:
+// waiting for an exact number would mean sending the request first
+const DEFAULT_TPM_1MIN = 1_000_000
+const DEFAULT_TPM_5MIN = 4_000_000
+const DEFAULT_TPM_DAILY = 20_000_000
+
+const RATE_WINDOW_5MIN_MS = 5 * 60e3
+const RATE_WINDOW_30MIN_MS = 30 * 60e3
+const TPM_WINDOW_1MIN_MS = 60e3
+const TPM_WINDOW_5MIN_MS = 5 * 60e3
+const TPM_WINDOW_DAILY_MS = 24 * 3600e3
+
+const chatCalls = new Map() // accountKey → ascending admission timestamps
+const chatTokens = new Map() // accountKey → ascending { at, tokens }
+
+// the effective thresholds of one account; a slow-start window divides every
+// one of them by four (RaccoonAiden's post-ban fragility)
+function throttleLimits(key, now = Date.now()) {
+  const slow = (slowStates.get(key) ?? 0) > now
+  const quarter = (n) => (slow ? Math.max(1, Math.floor(n / SLOW_START_FACTOR)) : n)
+  return {
+    per5: quarter(positiveEnv("RACCOON_MAX_PER_5MIN", DEFAULT_MAX_PER_5MIN)),
+    per30: quarter(positiveEnv("RACCOON_MAX_PER_30MIN", DEFAULT_MAX_PER_30MIN)),
+    tpm1: quarter(positiveEnv("RACCOON_TPM_1MIN", DEFAULT_TPM_1MIN)),
+    tpm5: quarter(positiveEnv("RACCOON_TPM_5MIN", DEFAULT_TPM_5MIN)),
+    tpmDaily: quarter(positiveEnv("RACCOON_TPM_DAILY", DEFAULT_TPM_DAILY)),
+  }
+}
+
+const estimateTokens = (raw) => Math.ceil(String(raw ?? "").length / 3)
+
+// drop entries that already left the window; timestamps are pushed in order,
+// so only the head can be stale
+function pruneBefore(list, cutoff, at = (x) => x) {
+  while (list.length && at(list[0]) <= cutoff) list.shift()
+  return list
+}
+
+function rateDenied(label, shown, limit, oldest, span, now) {
+  const wait = Math.max(1, Math.ceil((span - (now - oldest)) / 1000))
+  return {
+    ok: false,
+    message: `小浣熊本地节流：${label}内已调用 ${shown} 次（上限 ${limit}），请约 ${wait} 秒后重试`,
+  }
+}
+
+// how long until enough of the window's prompts expire for this one to fit;
+// dropping only the oldest row is not enough when the request is large
+function waitForBudget(rows, span, used, estimate, limit, now) {
+  let freed = 0
+  for (const row of rows) {
+    if (now - row.at >= span) continue
+    freed += row.tokens
+    if (used - freed + estimate <= limit) return Math.max(1, Math.ceil((span - (now - row.at)) / 1000))
+  }
+  return 1 // a single prompt larger than the whole budget can never fit
+}
+
+// admitChat checks one model call against both budgets of its own account.
+// "Rejected" means nothing was sent AND nothing was recorded: a retry after a
+// local 429 must not spend the budget the 429 was protecting.
+function admitChat(auth, raw, token = "", now = Date.now()) {
+  const key = accountKey(auth, token)
+  const limits = throttleLimits(key, now)
+
+  const calls = pruneBefore(chatCalls.get(key) ?? [], now - RATE_WINDOW_30MIN_MS)
+  chatCalls.set(key, calls)
+  const in5 = calls.filter((t) => now - t < RATE_WINDOW_5MIN_MS)
+  if (in5.length >= limits.per5) return rateDenied("5 分钟", in5.length + 1, limits.per5, in5[0], RATE_WINDOW_5MIN_MS, now)
+  if (calls.length >= limits.per30) return rateDenied("30 分钟", calls.length + 1, limits.per30, calls[0], RATE_WINDOW_30MIN_MS, now)
+
+  const estimate = estimateTokens(raw)
+  const tokens = pruneBefore(chatTokens.get(key) ?? [], now - TPM_WINDOW_DAILY_MS, (row) => row.at)
+  chatTokens.set(key, tokens)
+  const sum = (span) => tokens.reduce((n, row) => (now - row.at < span ? n + row.tokens : n), 0)
+  const budgets = [
+    { label: "1 分钟", span: TPM_WINDOW_1MIN_MS, used: sum(TPM_WINDOW_1MIN_MS), limit: limits.tpm1 },
+    { label: "5 分钟", span: TPM_WINDOW_5MIN_MS, used: sum(TPM_WINDOW_5MIN_MS), limit: limits.tpm5 },
+    { label: "24 小时", span: TPM_WINDOW_DAILY_MS, used: sum(TPM_WINDOW_DAILY_MS), limit: limits.tpmDaily },
+  ]
+  for (const b of budgets) {
+    if (b.used + estimate <= b.limit) continue
+    const wait = waitForBudget(tokens, b.span, b.used, estimate, b.limit, now)
+    return {
+      ok: false,
+      message:
+        `小浣熊本地节流：${b.label} token 预算不足（已用 ${b.used}，本次约 ${estimate}，上限 ${b.limit}），` +
+        `请约 ${wait} 秒后重试`,
+    }
+  }
+
+  // admitted: only now does the request count towards either window
+  calls.push(now)
+  tokens.push({ at: now, tokens: estimate })
+  return { ok: true, estimate }
+}
+
+// test hooks: simulate elapsed time and read back what was recorded
+function ageChatWindows(ms) {
+  for (const list of chatCalls.values()) for (let i = 0; i < list.length; i++) list[i] -= ms
+  for (const rows of chatTokens.values()) for (const row of rows) row.at -= ms
+}
+
+const throttleSnapshot = (auth, token = "") => {
+  const key = accountKey(auth, token)
+  return {
+    calls: [...(chatCalls.get(key) ?? [])],
+    tokens: (chatTokens.get(key) ?? []).map((row) => ({ ...row })),
+  }
 }
 
 // ── concurrency gate ───────────────────────────────────────────────────────
@@ -488,7 +702,7 @@ async function bodyText(input, init) {
 // to the payload itself). Every call carries the web client's device headers:
 // the points endpoints are fingerprinted by the same device as the model call.
 async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth = null) {
-  if (Date.now() < restrictedUntil) throw new Error(riskMessage())
+  if (parkedWindow(auth, token)) throw new Error(riskMessage(auth, token))
   const res = await fetch(url, {
     headers: { ...clientHeaders(token, "application/json"), ...extraHeaders },
     signal: AbortSignal.timeout(timeoutMs),
@@ -499,8 +713,8 @@ async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth 
   // they are checked before the generic !ok branch (a plain 429 stays a 429)
   const code = riskControl(text, res.status, !res.ok)
   if (code) {
-    parkAccount(code, auth)
-    throw new Error(riskMessage())
+    parkAccount(code, auth, token)
+    throw new Error(riskMessage(auth, token))
   }
   if (!res.ok) throw new Error(`小浣熊接口返回 HTTP ${res.status}`)
   let payload = null
@@ -699,6 +913,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   // one, and probing a restricted account again is what extends its ban
   parkPersister = (a, until, code) =>
     client.auth.set({ path: { id: ID }, body: { ...a, restrictedUntil: until, restrictedCode: code } })
+  // a slow-start window clears the spent park from the record at the same time
+  slowPersister = (next) => client.auth.set({ path: { id: ID }, body: next })
   // a failed catalog fetch keeps what was last known instead of falling back
   // to the static list (a restricted account still lists every model)
   const applyCatalog = (models) => {
@@ -748,7 +964,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     const code = riskControl(text, res.status, !res.ok)
     if (code) {
       parkAccount(code, auth)
-      throw parked(riskMessage())
+      throw parked(riskMessage(auth))
     }
     if (!res.ok) return false
     let payload = null
@@ -782,7 +998,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
         const code = riskControl(text, res.status, !res.ok)
         if (code) {
           parkAccount(code, a)
-          throw parked(riskMessage())
+          throw parked(riskMessage(a))
         }
       }
       if (res.ok) {
@@ -828,7 +1044,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       if (a?.type !== "oauth" || !a.access) throw new SignedOut("小浣熊：未登录")
       // a park written by an earlier process still stands: do not touch
       // upstream (not even the refresh endpoint) until it expires
-      if (adoptPark(a)) throw parked(riskMessage())
+      if (adoptPark(a)) throw parked(riskMessage(a))
       let cur = a
       if (!cur.deviceId) {
         cur = { ...cur, deviceId: deviceIdOf(cur.access) }
@@ -1197,9 +1413,19 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             } catch {
               return errorResponse(400, "a request that isn't JSON")
             }
-            // a parked account sends nothing upstream — not even a renewal:
-            // every retry while restricted is logged as one more abnormal call
-            if (Date.now() < restrictedUntil) return errorResponse(429, riskMessage())
+            // both checks run before anything leaves the process: a parked or
+            // over-budget account must not spend a request on a 429 it already
+            // knows about. Both are keyed by the caller's own account, so a
+            // ban or a throttle on one account never answers for another.
+            let preAuth = null
+            try {
+              preAuth = await getAuth()
+            } catch {}
+            if (preAuth?.type === "oauth") {
+              if (adoptPark(preAuth)) return errorResponse(429, riskMessage(preAuth))
+              const admission = admitChat(preAuth, raw)
+              if (!admission.ok) return errorResponse(429, admission.message)
+            }
             let cred
             try {
               cred = await fresh(getAuth)
@@ -1244,7 +1470,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
               const code = riskControl(text, res.status)
               if (code) {
                 parkAccount(code, cred)
-                return errorResponse(429, riskMessage())
+                return errorResponse(429, riskMessage(cred))
               }
               return errorResponse(res.status, `小浣熊上游返回 ${res.status}: ${text || "无错误说明"}`)
             }
@@ -1309,7 +1535,9 @@ export async function RaccoonAuthPlugin({ client } = {}) {
         try {
           // NO park check here: the catalog is not a model call (it answers
           // even while the account is restricted), and shrinking the list to
-          // the static five during a cooldown is how deepseek/glm "disappear"
+          // the static five during a cooldown is how deepseek/glm "disappear".
+          // Nothing account-scoped from the park/throttle maps is read either:
+          // this request stands on its own, as it did before.
           const res = await fetch(`${llmBase()}/model_catalog`, {
             headers: clientHeaders(auth.access, "application/json"),
             signal: AbortSignal.timeout(10_000),
@@ -1364,12 +1592,23 @@ export const _internal = {
   riskControl,
   riskMessage,
   adoptPark,
+  parkedWindow,
+  accountKey,
+  throttleLimits,
+  admitChat,
+  estimateTokens,
+  throttleSnapshot,
+  advanceThrottleForTest: ageChatWindows,
   resetChatGate: () => chatGate.reset(),
   isIamToken,
-  parkForTest: (code) => parkAccount(code),
+  parkForTest: (code, auth, token) => parkAccount(code, auth, token),
   resetRiskControl: () => {
-    restrictedUntil = 0
-    restrictedCode = 0
+    // a fresh process starts with no parks, no slow-start windows and no
+    // throttle history; the records on disk are what a later process adopts
+    parkStates.clear()
+    slowStates.clear()
+    chatCalls.clear()
+    chatTokens.clear()
   },
   renewWindow,
   stripBearer,
