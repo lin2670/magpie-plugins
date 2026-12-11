@@ -97,6 +97,10 @@ describe("the plugin", () => {
           description:
             "搜索档位（默认 2）。同一 agent 循环的强度档：2 起步最省，3/4 检索更宽（耗时与轮次不一定少，2026-12 实测）；1/0 无效。一般不用填",
         },
+        max_chars: {
+          type: "integer",
+          description: "答案字符数上限（默认 6000，上限 100000）。超长时保留开头的结论部分并注明原文长度；需要完整长文时调大",
+        },
       },
       required: ["query"],
     })
@@ -135,6 +139,23 @@ describe("workbuddy_search", () => {
     const now = new Date(Date.now() + 8 * 3600 * 1000)
     const stamped = `[当前时间：${now.getUTCFullYear()}年${now.getUTCMonth() + 1}月${now.getUTCDate()}日] 上海今天天气`
     expect(fake.state.searchBody).toEqual({ query: stamped, search_mode: 2, stream: true, biz_via: "public" })
+  })
+
+  test("an answer past max_chars is cut with its full length named, max_chars rides the body", async () => {
+    const { tool } = await pluginWith()
+    const out = await tool.workbuddy_search.execute({ query: "上海天气", max_chars: 5 })
+    expect(out).toContain("…（已截断，原文")
+    expect(out).toMatch(/原文 \d+ 字符/)
+    expect(out).toContain("站点 workbuddy") // the metadata line survives the cut
+    expect(fake.state.searchBody).toEqual({
+      query: "上海天气",
+      search_mode: 2,
+      stream: true,
+      biz_via: "public",
+    })
+    // an answer within the cap goes through whole
+    const whole = await tool.workbuddy_search.execute({ query: "上海天气" })
+    expect(whole).not.toContain("已截断")
   })
 
   test("a bad JSON frame is skipped, the answer still arrives", async () => {

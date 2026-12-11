@@ -42,6 +42,11 @@ const FETCH_CONCURRENCY = 2
 const MAX_SEARCH_SECONDS = 300
 const MAX_FETCH_SECONDS = 120
 const MAX_PROGRESS = 5
+// answers measured 3.5K-21K chars; an agent turn only quotes a few lines, so
+// the default cap keeps the head (the upstream leads with its conclusion) and
+// names the full length when it cuts
+const DEFAULT_ANSWER_CHARS = 6000
+const MAX_ANSWER_CHARS = 100000
 const DEFAULT_FETCH_PROMPT = "提取并返回该网页的主要正文内容"
 const DEFAULT_FETCH_MAX = 50000
 const MAX_FETCH_LENGTH = 100000
@@ -502,6 +507,10 @@ function searchTool(sel) {
           type: "integer",
           description: "搜索档位（默认 2）。同一 agent 循环的强度档：2 起步最省，3/4 检索更宽（耗时与轮次不一定少，2026-12 实测）；1/0 无效。一般不用填",
         },
+        max_chars: {
+          type: "integer",
+          description: `答案字符数上限（默认 ${DEFAULT_ANSWER_CHARS}，上限 ${MAX_ANSWER_CHARS}）。超长时保留开头的结论部分并注明原文长度；需要完整长文时调大`,
+        },
       },
       required: ["query"],
     },
@@ -512,10 +521,12 @@ function searchTool(sel) {
         if (!query) return "执行失败：query 不能为空"
         const site = siteOf(args.site)
         const seconds = Math.min(MAX_SEARCH_SECONDS, positive(args.timeout_seconds, 120))
+        const maxChars = Math.min(MAX_ANSWER_CHARS, positive(args.max_chars, DEFAULT_ANSWER_CHARS))
         const signal = AbortSignal.any([AbortSignal.timeout(seconds * 1000), ...(ctx?.abort ? [ctx.abort] : [])])
         return await searchOnce(sel, site, anchorDate(query, started), {
           account: args.account,
           searchMode: Number.isInteger(args.search_mode) && args.search_mode >= 0 ? args.search_mode : 2,
+          maxChars,
           signal,
           started,
           fetchImpl: sel.fetchImpl,
@@ -527,7 +538,7 @@ function searchTool(sel) {
   }
 }
 
-async function searchOnce(sel, site, query, { account, searchMode = 2, signal, started, fetchImpl }) {
+async function searchOnce(sel, site, query, { account, searchMode = 2, maxChars = DEFAULT_ANSWER_CHARS, signal, started, fetchImpl }) {
   // a meter snapshot before the search on the account picked first, and one
   // after on whichever account answered: agenttool is free, and the two claim
   // it with a number
@@ -572,7 +583,13 @@ async function searchOnce(sel, site, query, { account, searchMode = 2, signal, s
   const progress = out.progress.length ? `；进度 ${out.progress.join(" / ")}` : ""
   const ms = Date.now() - started
   const sources = domains ? `来源 ${domains}；` : ""
-  return `${out.answer}\n\n---\n${sources}站点 ${site.key}；耗时 ${(ms / 1000).toFixed(1)} 秒；账号 ${out.key}${credits}${progress}`
+  // answers run 3.5K-21K chars (measured): a whole one can eat an agent turn's
+  // context. The head carries the direct answer (the upstream writes its
+  // conclusion first), so an answer past max_chars is cut and says so with the
+  // full length. The CLI can raise the cap; the agent path gets the default.
+  const full = out.answer
+  const answer = full.length > maxChars ? full.slice(0, maxChars) + `\n\n…（已截断，原文 ${full.length} 字符；magpie tool workbuddy-tools_workbuddy_search --max_chars ${MAX_ANSWER_CHARS} 可取全文）` : full
+  return `${answer}\n\n---\n${sources}站点 ${site.key}；耗时 ${(ms / 1000).toFixed(1)} 秒；账号 ${out.key}${credits}${progress}`
 }
 
 function fetchTool(sel) {
