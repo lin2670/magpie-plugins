@@ -1,0 +1,22 @@
+{
+  "name": "magpie-workbuddy-tools",
+  "version": "0.1.0",
+  "description": "WorkBuddy deep search and page reading as tools for every coding agent, through magpie's MCP server",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "README.md"],
+  "keywords": ["magpie", "magpie-tools", "opencode-plugin", "workbuddy", "search", "webfetch"],
+  "license": "MIT",
+  "scripts": {
+    "test": "bun test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lin2670/magpie-plugins.git",
+    "directory": "packages/workbuddy-tools"
+  },
+  "bugs": {
+    "url": "https://github.com/lin2670/magpie-plugins/issues"
+  },
+  "homepage": "https://github.com/lin2670/magpie-plugins#readme"
+}
