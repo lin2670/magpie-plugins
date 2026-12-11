@@ -92,6 +92,11 @@ describe("the plugin", () => {
         site: { type: "string", enum: ["workbuddy", "workbuddy-ai"], description: "站点（默认 workbuddy 国内站）" },
         account: { type: "string", description: "指定账号键，如 workbuddy#xxxxx（默认最少最近使用）" },
         timeout_seconds: { type: "integer", description: "超时秒数（默认 120，上限 300）" },
+        search_mode: {
+          type: "integer",
+          description:
+            "搜索档位（默认 2）。同一 agent 循环的强度档：2 起步最省，3/4 检索更宽（耗时与轮次不一定少，2026-12 实测）；1/0 无效。一般不用填",
+        },
       },
       required: ["query"],
     })

@@ -498,6 +498,10 @@ function searchTool(sel) {
         site: { type: "string", enum: ["workbuddy", "workbuddy-ai"], description: "站点（默认 workbuddy 国内站）" },
         account: { type: "string", description: "指定账号键，如 workbuddy#xxxxx（默认最少最近使用）" },
         timeout_seconds: { type: "integer", description: "超时秒数（默认 120，上限 300）" },
+        search_mode: {
+          type: "integer",
+          description: "搜索档位（默认 2）。同一 agent 循环的强度档：2 起步最省，3/4 检索更宽（耗时与轮次不一定少，2026-12 实测）；1/0 无效。一般不用填",
+        },
       },
       required: ["query"],
     },
@@ -511,6 +515,7 @@ function searchTool(sel) {
         const signal = AbortSignal.any([AbortSignal.timeout(seconds * 1000), ...(ctx?.abort ? [ctx.abort] : [])])
         return await searchOnce(sel, site, anchorDate(query, started), {
           account: args.account,
+          searchMode: Number.isInteger(args.search_mode) && args.search_mode >= 0 ? args.search_mode : 2,
           signal,
           started,
           fetchImpl: sel.fetchImpl,
@@ -522,7 +527,7 @@ function searchTool(sel) {
   }
 }
 
-async function searchOnce(sel, site, query, { account, signal, started, fetchImpl }) {
+async function searchOnce(sel, site, query, { account, searchMode = 2, signal, started, fetchImpl }) {
   // a meter snapshot before the search on the account picked first, and one
   // after on whichever account answered: agenttool is free, and the two claim
   // it with a number
@@ -533,7 +538,7 @@ async function searchOnce(sel, site, query, { account, signal, started, fetchImp
     const res = await fetchImpl(baseOf(site) + "/agenttool/v1/agentic_search", {
       method: "POST",
       headers: searchHeaders(c.auth),
-      body: JSON.stringify({ query, search_mode: 2, stream: true, biz_via: "public" }),
+      body: JSON.stringify({ query, search_mode: searchMode, stream: true, biz_via: "public" }),
       signal,
     })
     // the account took the upstream hit whatever comes back: the throttle
