@@ -103,10 +103,10 @@ describe("the plugin", () => {
 describe("workbuddy_search", () => {
   test("the whole agent loop: synthesis answer, progress and account in the metadata", async () => {
     const { tool } = await pluginWith()
-    const out = await tool.workbuddy_search.execute({ query: "今天上海天气" })
+    const out = await tool.workbuddy_search.execute({ query: "上海天气" })
 
     // the answer body, then the metadata line
-    expect(out).toContain("关于「今天上海天气」的综合答案。")
+    expect(out).toContain("关于「上海天气」的综合答案。")
     expect(out).toContain("站点 workbuddy")
     expect(out).toContain("账号 workbuddy") // the bare id is first, on a first use
     expect(out).toContain("credits 变化 0")
@@ -116,11 +116,20 @@ describe("workbuddy_search", () => {
     expect(out.startsWith("执行失败")).toBe(false)
 
     // the request: the desktop client's body, the bare id's token, the one header
-    expect(fake.state.searchBody).toEqual({ query: "今天上海天气", search_mode: 2, stream: true, biz_via: "public" })
+    expect(fake.state.searchBody).toEqual({ query: "上海天气", search_mode: 2, stream: true, biz_via: "public" })
     expect(fake.state.calls.search).toHaveLength(1)
     expect(fake.state.calls.search[0].access).toBe("access-charlie")
     expect(fake.state.calls.search[0].headers["content-type"]).toBe("application/json")
     expect(fake.state.calls.search[0].headers["x-conversation-request-id"]).toMatch(/^[0-9a-f]{32}$/)
+  })
+
+  test("a relative-time query is stamped with the real date before it goes upstream", async () => {
+    const { tool } = await pluginWith()
+    const rel = await tool.workbuddy_search.execute({ query: "上海今天天气" })
+    expect(rel).toContain("关于「")
+    const now = new Date(Date.now() + 8 * 3600 * 1000)
+    const stamped = `[当前时间：${now.getUTCFullYear()}年${now.getUTCMonth() + 1}月${now.getUTCDate()}日] 上海今天天气`
+    expect(fake.state.searchBody).toEqual({ query: stamped, search_mode: 2, stream: true, biz_via: "public" })
   })
 
   test("a bad JSON frame is skipped, the answer still arrives", async () => {
@@ -428,6 +437,21 @@ describe("no store", () => {
 })
 
 describe("internals", () => {
+  test("a relative-time query gets the real date stamped in", () => {
+    const at = Date.UTC(2026, 11, 11, 4, 0, 0) // 2026-12-11 04:00 UTC = 北京时间 12:00
+    expect(_internal.anchorDate("今日AI热点", at)).toBe("[当前时间：2026年12月11日] 今日AI热点")
+    expect(_internal.anchorDate("本月大模型发布", at)).toBe("[当前时间：2026年12月11日] 本月大模型发布")
+    expect(_internal.anchorDate("latest Bun release", at)).toBe("[当前时间：2026年12月11日] latest Bun release")
+  })
+
+  test("a query with its own full date, or no relative word, is left alone", () => {
+    const at = Date.UTC(2026, 11, 11, 4, 0, 0)
+    expect(_internal.anchorDate("2026年12月11日 AI 热点", at)).toBe("2026年12月11日 AI 热点")
+    expect(_internal.anchorDate("2026-12-11 AI 热点", at)).toBe("2026-12-11 AI 热点")
+    expect(_internal.anchorDate("Bun 是什么", at)).toBe("Bun 是什么")
+    expect(_internal.anchorDate("", at)).toBe("")
+  })
+
   test("WORKBUDDY_SEARCH_HOURLY is read as the bound's older name", () => {
     const saved = process.env.WORKBUDDY_TOOLS_HOURLY
     delete process.env.WORKBUDDY_TOOLS_HOURLY

@@ -461,6 +461,27 @@ function createSelector({ dir, fetchImpl = globalThis.fetch, now = Date.now } = 
 
 // ---- the tools ----------------------------------------------------------------
 
+// anchorDate pins relative time words (今日/今天/本月/今年… and English today/
+// this month…) to the machine's real date. The upstream anchors them badly
+// (2026-12 measured: a query of just 今日AI热点 mixed last December's dense
+// coverage in without a year on it), so the plugin stamps the full date into
+// the query itself instead of trusting the caller. Only stamped when the query
+// carries a relative word and no full date of its own (yyyy-m-d / yyyy/m/d);
+// 北京时间 is the natural frame for these CN-site queries.
+const RELATIVE_TIME =
+  /(今天|今日|本日|昨日|昨天|前天|本周|本周一|本月|当月|今年|本年度|上半年|下半年|最近|最新|目前|当前|现在|today|yesterday|this week|this month|this year|latest|recent|currently)/i
+const ABSOLUTE_DATE = /\d{4}\s*[-年/]\s*\d{1,2}\s*[-月/]\s*\d{1,2}/
+function anchorDate(query, now = Date.now()) {
+  if (!RELATIVE_TIME.test(query) || ABSOLUTE_DATE.test(query)) return query
+  // 北京时间（UTC+8），与 .cn 站点读者一致：直接移 8 小时再取 y-m-d
+  const bj = new Date(now + 8 * 3600 * 1000)
+  const y = bj.getUTCFullYear()
+  const m = bj.getUTCMonth() + 1
+  const d = bj.getUTCDate()
+  const date = `${y}年${m}月${d}日`
+  return `[当前时间：${date}] ${query}`
+}
+
 function searchTool(sel) {
   return {
     description:
@@ -488,7 +509,12 @@ function searchTool(sel) {
         const site = siteOf(args.site)
         const seconds = Math.min(MAX_SEARCH_SECONDS, positive(args.timeout_seconds, 120))
         const signal = AbortSignal.any([AbortSignal.timeout(seconds * 1000), ...(ctx?.abort ? [ctx.abort] : [])])
-        return await searchOnce(sel, site, query, { account: args.account, signal, started, fetchImpl: sel.fetchImpl })
+        return await searchOnce(sel, site, anchorDate(query, started), {
+          account: args.account,
+          signal,
+          started,
+          fetchImpl: sel.fetchImpl,
+        })
       } catch (e) {
         return failed(e)
       }
@@ -661,6 +687,7 @@ export const _internal = {
   HOURLY,
   NO_ACCOUNT,
   DEFAULT_FETCH_PROMPT,
+  anchorDate,
   createSelector,
   dirFrom,
   readStore,
