@@ -1108,6 +1108,124 @@ describe("checkin", () => {
   })
 })
 
+// since 2026-12-09 the vendor hands out no daily credits of its own: they are
+// claimed by hand behind an Aliyun captcha, and setting_info's
+// daily_point_claim says how the day stands. The plugin never asks the claim
+// endpoints (the captcha's answer is a person's, given in Raccoon's own page).
+describe("checkin with hand-claimed credits", () => {
+  const claimable = () => ({ enabled: true, status: "claimable", points: 300, business_date_timestamp: Date.now() })
+  const settled = { onboardingGrants: { desktop_login_grant: 1, mobile_login_grant: 1 } }
+
+  test("credits waiting to be claimed read captcha, say where to claim them, and are never claimed", async () => {
+    fake.state.claim = claimable()
+    saved = { ...saved, ...settled }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("captcha")
+    expect(result.credit).toBeUndefined()
+    expect(result.message).toContain("待领取")
+    expect(result.message).toContain("24:00")
+    expect(result.message).toContain("https://xiaohuanxiong.com/work")
+    expect(result.message).not.toContain("已领取")
+    expect(fake.state.settingCalls).toBe(1)
+    expect(fake.state.claimCalls).toEqual([])
+  })
+
+  test("no bill is read for a day the vendor already describes", async () => {
+    fake.state.claim = claimable()
+    saved = { ...saved, ...settled }
+    const asked = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input)
+      if (/\/points\/v[12]\//.test(String(url))) asked.push(new URL(url).pathname)
+      return realFetch(input, init)
+    }
+    try {
+      expect((await plugin.auth.checkin(getAuth)).outcome).toBe("captcha")
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // setting_info alone decides: no bill, and no claim endpoint
+    expect(asked).toEqual([])
+    expect(fake.state.settingCalls).toBe(1)
+  })
+
+  test("credits claimed in Raccoon read done", async () => {
+    fake.state.claim = { enabled: true, status: "claimed", points: 300 }
+    saved = { ...saved, ...settled }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.message).toContain("今日每日积分已领取")
+    expect(fake.state.claimCalls).toEqual([])
+  })
+
+  test("the vendor's word decides even when the bills cannot be read", async () => {
+    fake.state.claim = { enabled: true, status: "claimed", points: 300 }
+    saved = { ...saved, ...settled }
+    const realFetch = globalThis.fetch
+    let billsAsked = 0
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input)
+      if (String(url).includes("/points/v1/bills")) {
+        billsAsked++
+        return Promise.resolve(new Response("forbidden", { status: 403 }))
+      }
+      return realFetch(input, init)
+    }
+    try {
+      expect((await plugin.auth.checkin(getAuth)).outcome).toBe("done")
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // the bills are not consulted at all on a day the vendor already describes
+    expect(billsAsked).toBe(0)
+  })
+
+  test("the first-login grants still ride along and say the credits wait", async () => {
+    fake.state.claim = claimable()
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    // the two one-time grants, 3000 each; the day's 300 are not among them
+    expect(result.credit).toBe(6000)
+    expect(result.message).toContain("新手奖励")
+    expect(result.message).toContain("待领取")
+    expect(fake.state.grantCalls).toBe(2)
+    expect(saved.onboardingGrants?.desktop_login_grant).toBeTruthy()
+  })
+
+  test("a first-login grant already paid still says the credits wait", async () => {
+    fake.state.claim = claimable()
+    // both first-login grants settled: nothing is paid this time, so the day
+    // itself is still waiting
+    saved = { ...saved, ...settled }
+    expect((await plugin.auth.checkin(getAuth)).outcome).toBe("captcha")
+  })
+
+  test("an account whose credits are not claimed by hand reads the bills as before", async () => {
+    saved = { ...saved, ...settled }
+    for (const claim of [null, { enabled: false, status: "claimable" }, { enabled: "true", status: "claimable" }, { enabled: true, status: "something-new" }]) {
+      fake.state.reset()
+      fake.state.claim = claim
+      // setting_info grants the day, and the bill shows it
+      expect((await plugin.auth.checkin(getAuth)).outcome).toBe("claimed")
+      // setting_info grants nothing and no grant bill is there
+      fake.state.grantedToday = false
+      fake.state.grantAfterSetting = false
+      expect((await plugin.auth.checkin(getAuth)).outcome).toBe("done")
+    }
+  })
+
+  test("dailyClaimOf reads only enabled claims it knows", () => {
+    expect(_internal.dailyClaimOf({ daily_point_claim: { enabled: true, status: "claimable" } })).toBe("claimable")
+    expect(_internal.dailyClaimOf({ daily_point_claim: { enabled: true, status: "claimed" } })).toBe("claimed")
+    expect(_internal.dailyClaimOf({ daily_point_claim: { enabled: false, status: "claimable" } })).toBe("")
+    expect(_internal.dailyClaimOf({ daily_point_claim: { enabled: "true", status: "claimable" } })).toBe("")
+    expect(_internal.dailyClaimOf({ daily_point_claim: null })).toBe("")
+    expect(_internal.dailyClaimOf({})).toBe("")
+    expect(_internal.dailyClaimOf(null)).toBe("")
+  })
+})
+
 describe("models", () => {
   test("the account's catalog is registered into the provider table", async () => {
     const p = { models: { ..._internal.FALLBACK_MODELS } }

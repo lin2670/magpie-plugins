@@ -36,6 +36,13 @@ export function fakeRaccoon() {
     bindStatus: 200,
     grantAfterSetting: true,
     grantedToday: false,
+    // setting_info's daily_point_claim as the vendor answers it since
+    // 2026-12-09 (null: the account's credits are not claimed by hand, the
+    // older shape, where setting_info itself hands out the day's grant)
+    claim: null,
+    // every daily-claim request the plugin sent: it must send none, the
+    // captcha's answer is a person's to give in Raccoon's own page
+    claimCalls: [],
     webCode: "web-code-1",
     spentCodes: new Set(),
     grantedFirstLogin: new Set(),
@@ -65,6 +72,8 @@ export function fakeRaccoon() {
       state.riskBody = "检测到异常调用或非官方客户端访问，账号已临时限制使用"
       state.grantAfterSetting = true
       state.grantedToday = false
+      state.claim = null
+      state.claimCalls = []
       state.webCode = "web-code-1"
       state.spentCodes = new Set()
       state.grantedFirstLogin = new Set()
@@ -144,7 +153,19 @@ export function fakeRaccoon() {
         state.settingCalls++
         state.settingHeaders.push(Object.fromEntries(req.headers))
         if (state.grantAfterSetting) state.grantedToday = true
-        return json(200, { code: 0, data: { point_grant_popups: null, point_grant_toast: null } })
+        // daily_point_claim rides along only for accounts whose credits are
+        // claimed by hand
+        return json(200, {
+          code: 0,
+          data: { point_grant_popups: null, point_grant_toast: null, ...(state.claim ? { daily_point_claim: state.claim } : {}) },
+        })
+      }
+
+      // the hand claim (prepare, then daily-claim with the captcha's answer):
+      // recorded, and refused, so a test can prove the plugin never asks
+      if (url.pathname === "/api/web/points/v2/daily-claim/prepare" || url.pathname === "/api/web/points/v2/daily-claim") {
+        state.claimCalls.push(url.pathname)
+        return json(400, { code: 100000, message: "request_body_error" })
       }
 
       // the one-time first-login grants: one per endpoint per account
@@ -157,7 +178,10 @@ export function fakeRaccoon() {
       }
 
       if (url.pathname === "/api/web/points/v1/bills") {
-        const items = state.grantedToday ? [{ points: 6000, created_at: beijingNow(), event_name: "每日登录" }] : []
+        // the vendor's grant bill carries its own biz_type (daily_grant)
+        const items = state.grantedToday
+          ? [{ points: 6000, created_at: beijingNow(), event_name: state.claim ? "每日积分发放" : "每日登录", biz_type: "daily_grant" }]
+          : []
         return json(200, { code: 0, data: { items } })
       }
 

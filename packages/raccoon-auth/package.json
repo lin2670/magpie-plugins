@@ -1,7 +1,7 @@
 {
   "name": "magpie-raccoon-auth",
-  "version": "0.8.0",
-  "description": "magpie provider plugin: 小浣熊 Raccoon (xiaohuanxiong.com) — chat, models, points and the daily point grant, ported from aimod-cc/agent2api",
+  "version": "0.9.0",
+  "description": "magpie provider plugin: 小浣熊 Raccoon (xiaohuanxiong.com) — chat, models, points and the daily credit status, ported from aimod-cc/agent2api",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

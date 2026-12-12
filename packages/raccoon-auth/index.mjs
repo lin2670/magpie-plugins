@@ -660,6 +660,17 @@ function renewWindow(token) {
 const beijingToday = () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
+// the day's credits as setting_info states them (daily_point_claim, the field
+// client 1.3.0 reads to open its claim popup): "claimable" (they wait to be
+// claimed by hand), "claimed", or "" when the account's credits are not
+// claimed by hand or the answer names neither (the bills then decide, as
+// before 2026-12-09)
+const dailyClaimOf = (info) => {
+  const c = info?.daily_point_claim
+  if (!c || typeof c !== "object" || c.enabled !== true) return ""
+  return c.status === "claimable" || c.status === "claimed" ? c.status : ""
+}
+
 // A device id derived from the account uid, stable for the life of the
 // account: a random one reads upstream as "same account, a new device every
 // time", which is itself a risk signal (Coding2API credential.derive_device_id).
@@ -1196,7 +1207,19 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     return new Response(wrapped, { status: res.status, headers: { "content-type": "text/event-stream" } })
   }
 
-  // the daily point grant: the desktop client's settings page triggers it
+  // ── the daily credits ────────────────────────────────────────────────────
+  // Until 2026-12-09 the day's credits were handed out by setting_info itself
+  // (the first call of the day granted them). Since then the vendor claims
+  // them by hand: pressing 「领取积分」 in the web app or the 1.3.0 client is
+  // POST /api/web/points/v2/daily-claim/prepare, an Aliyun captcha, then
+  // POST /api/web/points/v2/daily-claim with the claim token and the captcha's
+  // answer (captcha_param). The answer is checked: a made-up one is refused
+  // with 1000201 captcha_invalid (read off the wire, 2026-12-12). Only a real
+  // browser session can give it, so this plugin never asks either endpoint —
+  // it reports whether the day's credits wait, and where to claim them.
+  //
+  // The first-login grants are a separate one-time reward with no captcha, so
+  // they are still claimed here.
   // ── the one-time first-login grants (the onboarding tasks) ────────────────
   // The vendor has no read-only "did this account already claim its first
   // login reward" endpoint, so the only source of truth is this account's
@@ -1244,20 +1267,52 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     return { ledger, claimed, points }
   }
 
-  // (idempotent for the day), and the bills say whether today's arrived
-  // (agent2api claim_daily_grant)
+  const DAILY_CLAIM_HINT =
+    "今日每日积分待领取：请在今天 24:00 前到小浣熊网页版或客户端（https://xiaohuanxiong.com/work）点「领取积分」，完成验证后到账"
+
   const checkin = async (getAuth) => {
     const a = await fresh(getAuth)
     const token = stripBearer(a.access)
+    let setting = null
     let triggerError = null
     try {
       // the web session's own identity: the desktop-windows headers that used
       // to ride here made one web JWT claim to be a desktop client, which is
       // itself the "abnormal call" shape the gateway flags
-      await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, undefined, a.deviceId, a)
+      setting = await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, undefined, a.deviceId, a)
     } catch (e) {
       if (e?.signIn === "expired") throw e
       triggerError = e?.message ?? String(e)
+    }
+    // where the vendor says the day's credits are claimed by hand, its word
+    // decides the day: nothing here can grant them
+    const claim = dailyClaimOf(setting)
+    // the one-time grants ride along with the first check-in: unsettled keys
+    // are pressed once, the ledger is written back, and later check-ins skip
+    // settled keys entirely (both granted:true and granted:false settle —
+    // either answer means the reward is decided)
+    let onboardingMsg = ""
+    if (!ONBOARDING_TASKS.every((t) => a.onboardingGrants?.[t.key])) {
+      const { ledger, claimed, points } = await claimOnboarding(a)
+      if (claimed > 0) await client.auth.set({ path: { id: ID }, body: { ...a, onboardingGrants: ledger } })
+      const settledCount = ONBOARDING_TASKS.filter((t) => ledger[t.key]).length
+      if (settledCount === ONBOARDING_TASKS.length)
+        onboardingMsg = claimed > 0 ? `；新手奖励领取 ${claimed} 项 +${points}` : "；新手奖励已领取过"
+      else if (claimed > 0) onboardingMsg = `；新手奖励领取 ${claimed} 项 +${points}`
+    }
+    const onboardingCredit = toInt(onboardingMsg.match(/\+(\d+)/)?.[1])
+    // the vendor's own word settles the day: the credits wait behind a
+    // captcha, or they are already claimed. No bill is read for it — setting_info
+    // is asked in a browser session too, where it no longer grants anything
+    if (claim === "claimable") {
+      if (onboardingCredit > 0)
+        return { outcome: "claimed", credit: onboardingCredit, message: `${onboardingMsg.slice(1)}；${DAILY_CLAIM_HINT}` }
+      return { outcome: "captcha", message: DAILY_CLAIM_HINT }
+    }
+    if (claim === "claimed") {
+      if (onboardingCredit > 0)
+        return { outcome: "claimed", credit: onboardingCredit, message: `今日每日积分已领取${onboardingMsg}` }
+      return { outcome: "done", message: `今日每日积分已领取${onboardingMsg}` }
     }
     let bills = null
     let billsError = null
@@ -1272,22 +1327,9 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       .map((item) => ({ points: toInt(item?.points), at: String(item?.created_at ?? "") }))
       .filter((g) => g.points != null && g.points > 0 && g.at.slice(0, 10) === today)
       .reduce((sum, g) => sum + g.points, 0)
-    if (triggerError) return { outcome: "failed", message: `签到触发失败：${triggerError}` }
+    if (triggerError) return { outcome: "failed", message: `读取签到状态失败：${triggerError}` }
     if (billsError) return { outcome: "failed", message: `未能核对今日入账：${billsError}` }
-    // the one-time grants ride along with the first check-in: unsettled keys
-    // are pressed once, the ledger is written back, and later check-ins skip
-    // settled keys entirely (both granted:true and granted:false settle —
-    // either answer means the reward is decided)
-    let onboardingMsg = ""
-    if (!ONBOARDING_TASKS.every((t) => a.onboardingGrants?.[t.key])) {
-      const { ledger, claimed, points } = await claimOnboarding(a)
-      if (claimed > 0) await client.auth.set({ path: { id: ID }, body: { ...a, onboardingGrants: ledger } })
-      const settledCount = ONBOARDING_TASKS.filter((t) => ledger[t.key]).length
-      if (settledCount === ONBOARDING_TASKS.length)
-        onboardingMsg = claimed > 0 ? `；新手奖励领取 ${claimed} 项 +${points}` : "；新手奖励已领取过"
-      else if (claimed > 0) onboardingMsg = `；新手奖励领取 ${claimed} 项 +${points}`
-    }
-    if (granted > 0) return { outcome: "claimed", credit: granted + (onboardingMsg.match(/\+(\d+)/)?.[1] ? Number(onboardingMsg.match(/\+(\d+)/)[1]) : 0), message: `今日积分 +${granted}${onboardingMsg}` }
+    if (granted > 0) return { outcome: "claimed", credit: granted + onboardingCredit, message: `今日积分 +${granted}${onboardingMsg}` }
     if (onboardingMsg) return { outcome: "claimed", message: `今日未见积分入账（可能已领取）${onboardingMsg}`.trim() }
     return { outcome: "done", message: "今日未见积分入账（可能已领取）" }
   }
@@ -1615,4 +1657,5 @@ export const _internal = {
   toInt,
   beijingToday,
   beijingMidnight,
+  dailyClaimOf,
 }

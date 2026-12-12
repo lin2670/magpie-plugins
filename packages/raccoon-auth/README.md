@@ -1,6 +1,6 @@
 # magpie-raccoon-auth
 
-小浣熊（Raccoon，商汤 xiaohuanxiong.com）的 magpie provider 插件：登录、模型清单、聊天转发、积分余额与每日积分（桌面登录积分）签到。
+小浣熊（Raccoon，商汤 xiaohuanxiong.com）的 magpie provider 插件：登录、模型清单、聊天转发、积分余额与每日积分状态（2026-12-09 起每日积分需在客户端手动领取，插件只报告是否已领）。
 
 请求形态移植自 [aimod-cc/agent2api](https://github.com/aimod-cc/agent2api)（MIT）的 `providers/raccoon`，按 magpie 插件 API 重写。
 
@@ -33,7 +33,12 @@ magpie plugin login raccoon     # 选「网页登录」/「从 agent2api 导入�
 封禁刚到期时（账号记录里 `restrictedUntil` 已过、且距解封不超过 24 小时）自动进入 **4 小时慢启动观察期**：上述五项阈值全部降为 1/4（5 分钟 10 次、30 分钟 30 次、1 分钟 25 万 / 5 分钟 100 万 / 日 500 万 token），记录中的 `restrictedUntil` / `restrictedCode` 被清掉、改写为 `slowUntil`；观察期过后恢复正常阈值；更早的历史残留值（例如几天前留下的字段）不会触发观察期，避免健康账号被无谓限速。观察期长度用 `RACCOON_SLOW_START_MS`（默认 `14400000`，即 4 小时）可调。
 - **模型**：`GET {llmBase}/model_catalog`（失败时沿用上一份已知目录，没有缓存才回落到静态 5 个；重复名首个生效）。目录接口不是模型调用，封禁冷却期照样请求 —— 否则 deepseek/glm 这类模型会随冷却一起从列表里消失。
 - **余额（usage）**：`GET /api/web/points/v1/balance` + `entitlement_info`。
-- **每日签到（checkin）**：`GET /api/web/office/v3/setting_info`（web 会话身份，按天幂等触发发放）→ `GET /api/web/points/v1/bills` 核对今日（北京时间）入账，入账即 `claimed`。
+- **每日签到（checkin）**：`GET /api/web/office/v3/setting_info`（web 会话身份），读其中的 `daily_point_claim`。**2026-12-09 起上游把每日积分从自动发放改成了手动领取**（在网页版或客户端点「领取积分」，要过阿里云验证码），所以插件只如实报告状态、不代领：
+  - `status: "claimable"`（今日未领）→ `outcome: "captcha"`，并提示到小浣熊网页版或客户端点「领取积分」；
+  - `status: "claimed"`（今日已领）→ `outcome: "done"`；
+  - 接口没有 `daily_point_claim`（或不是 `enabled`）→ 沿用旧判定：`GET /api/web/points/v1/bills` 核对今日（北京时间）入账。
+
+  插件不调用 `POST /api/web/points/v2/daily-claim/prepare` 与 `POST /api/web/points/v2/daily-claim`：领取请求要带验证码答案 `captcha_param`，后端会校验（伪造的回 `1000201 captcha_invalid`），只有真实浏览器会话能给出。需要自动领取时，由浏览器自动化在真实页面里点（本机为 `~/.raccoon-claim/claim.mjs`，每天定时运行）。
 - **新手奖励（一次性，随首次签到自动补领）**：两条首登奖励端点各领一次——`POST /api/web/desktop/v1/login/points/grant`（桌面端身份头）与 `POST /api/web/mobile/v1/login/points/grant`（手机端身份头 `app-android`，两端认同一把 Bearer token）。上游没有「领没领过」的只读口，插件按账号记本地台账（`onboardingGrants`）：一次请求无论 `granted` 真假都算该条落定，之后不再发请求；老账号若奖励早被官方客户端领掉，首次请求回 `granted:false`，同样落定。
 
 ## 与 agent2api 并存的注意
