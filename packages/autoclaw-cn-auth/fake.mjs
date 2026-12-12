@@ -40,7 +40,44 @@ const cardRequestOk = (h) =>
   h.get("x-version") === "2.6.0" &&
   h.get("user-agent") === CARD_UA
 
-export function fakeAutoClaw() {
+// ── the two deployments ────────────────────────────────────────────────────
+// The 国际版 differs on the wire in exactly the places below (measured
+// 2026-12-12): the task list is a bare array with four tasks (daily_signin pays
+// 400/day), there is no subscribe-info route (404), the catalog ships glm-5.4
+// (six models), and the wallets are the same v2 shape with 奖励积分 labels.
+// Everything else (signing, check-in card, ledgers, user-info, proxy) is shared.
+const CN_TASK_IDS = ["daily_signin", "daily_inspiration_center"]
+const INTL_TASK_IDS = ["daily_signin", "daily_inspiration_center", "invite_friends", "upgrade_pc_app"]
+const CN_SIGNIN_REWARD = 200
+const INTL_SIGNIN_REWARD = 400
+const CN_WALLETS = [
+  { public_wallet_type: "daily", display_name: "赠送积分", balance: 200, display: true, priority: 1 },
+  { public_wallet_type: "long_term", display_name: "通用积分", balance: 12500, display: true, priority: 3 },
+  { public_wallet_type: "hidden", display_name: "隐藏", balance: 999, display: false, priority: 2 },
+]
+const INTL_WALLETS = [
+  { public_wallet_type: "reward", display_name: "奖励积分", balance: 10700, balance_view: "1w", display: true, priority: 10 },
+]
+
+const CN_CATALOG = [
+  { id: "zaicoding_glm-5.3", name: "GLM-5.3", reasoning: true, input: ["text"], contextWindow: 1048576, maxTokens: 307200, creditConsumptionLevel: "低" },
+  { id: "zai_glm-5.3-flash", name: "GLM-5.3-Flash", reasoning: true, input: ["text", "image"], contextWindow: 1048576, maxTokens: 131072, creditConsumptionLevel: "中" },
+  { id: "zai_auto", name: "Auto", reasoning: true, input: ["text", "image"] },
+  { id: "zai_auto-fast", name: "Auto Fast", reasoning: true, input: ["text"] },
+]
+const INTL_CATALOG = [
+  { id: "zai_auto", name: "Auto", reasoning: true, input: ["text", "image"] },
+  { id: "zai_auto-fast", name: "Auto Fast", reasoning: true, input: ["text"] },
+  { id: "zai_glm-5.4", name: "GLM-5.4", reasoning: true, input: ["text", "image"], contextWindow: 1048576, maxTokens: 131072, creditConsumptionLevel: "低" },
+  { id: "zaicoding_glm-5.3", name: "GLM-5.3", reasoning: true, input: ["text"], contextWindow: 1048576, maxTokens: 307200, creditConsumptionLevel: "低" },
+  { id: "zai_glm-5.3-flash", name: "GLM-5.3-Flash", reasoning: true, input: ["text", "image"], contextWindow: 1048576, maxTokens: 131072, creditConsumptionLevel: "中" },
+  { id: "zai_glm-5.3-flashx-legal", name: "GLM-5.3-FlashX-Legal", reasoning: true, input: ["text"], contextWindow: 1048576, maxTokens: 131072 },
+]
+
+// one deployment's mutable fake state. The two never share fields, so a case
+// staged on the 国际版 cannot leak into the 国内版 assertions.
+function makeState(kind) {
+  const intl = kind === "intl"
   const state = {
     phone: "13800138000",
     code: 123456,
@@ -59,9 +96,9 @@ export function fakeAutoClaw() {
     // user-info: a non-zero code models a failed login event (the plugin must
     // not treat it as reached)
     userInfoCode: 0,
-    // the wallets payload (null = the default three wallets)
-    walletTotal: 12700,
-    walletRows: null,
+    // the wallets payload (null = the deployment's default rows)
+    walletTotal: intl ? 10700 : 12700,
+    walletRows: intl ? INTL_WALLETS : null,
     // per-call balance sequence (empty = always walletTotal) and an HTTP
     // status to fail the wallets read with
     walletSequence: [],
@@ -120,12 +157,44 @@ export function fakeAutoClaw() {
     taskCalls: [],
     taskListCalls: 0,
     userInfoCalls: [],
+    // ── the 国际版's web OAuth (see docs/specs/2026-12-12-autoclaw-intl.md) ──
+    // captcha config step ①; `enabled: true` models the Aliyun slider
+    captchaConfig: { enabled: true, region: "cn", prefix: "x", scene_id: "s", captcha_supplier: "aliyun" },
+    // the `state` step ② puts into the consent URL, and the authorization
+    // code step ④ accepts
+    oauthState: "state-123",
+    oauthCode: "code-ok",
+    // a business code for step ② (0 = the normal answer)
+    oauthUrlCode: 0,
+    // an explicit consent URL ("" = the standard one carrying oauthState)
+    oauthUrl: "",
+    // the loopback ports step ② accepts (the client's registered four)
+    oauthPorts: [18432, 19654, 19723, 53699],
+    // step ④'s tokens (the access token carries the standard JWT claims)
+    oauthAccess: jwt(Math.floor(Date.now() / 1000) + 3600, "intl-1001", "1".repeat(64)),
+    oauthRefresh: "intl-refresh-1",
+    oauthUserId: "intl-1001",
+    // the login route's `user_name`. "" = the deployment default: the 国际版
+    // answers the server's own `"None"`, the 国内版 keeps a real-looking name
+    oauthUserName: "",
+    // the account profile (the 国际版的 display-name fallback): a non-zero HTTP
+    // status fails the read, and the email supplies the name's local part
+    profileStatus: 0,
+    profileEmail: "tester@example.com",
+    profileCalls: 0,
+    lastProfileHeaders: null,
+    lastProfileBody: null,
+    // every ①②④ call: { path, body }
+    oauthCalls: [],
     // the campaign / income ledgers share a pathname, so their call counts are
     // tracked separately; `ledgerCalls` stays the campaign alias existing
     // assertions rely on
     campaignLedgerCalls: 0,
     incomeLedgerCalls: 0,
     ledgerCalls: 0,
+    // the subscription read: the 国际版 route answers 404 and the plugin must
+    // never call it; the counter proves that
+    subscribeCalls: 0,
     walletCalls: 0,
     chatCalls: [],
     catalogCalls: 0,
@@ -141,8 +210,8 @@ export function fakeAutoClaw() {
       state.inspirationError = 0
       state.refreshNeedsFallback = false
       state.userInfoCode = 0
-      state.walletTotal = 12700
-      state.walletRows = null
+      state.walletTotal = intl ? 10700 : 12700
+      state.walletRows = intl ? INTL_WALLETS : null
       state.walletSequence = []
       state.walletStatus = 0
       state.taskListMode = "normal"
@@ -184,6 +253,7 @@ export function fakeAutoClaw() {
       state.campaignLedgerCalls = 0
       state.incomeLedgerCalls = 0
       state.ledgerCalls = 0
+      state.subscribeCalls = 0
       state.walletCalls = 0
       state.chatCalls = []
       state.catalogCalls = 0
@@ -191,8 +261,30 @@ export function fakeAutoClaw() {
       state.lastUserInfoHeaders = null
       state.lastProxyHeaders = null
       state.lastAuthHeader = null
+      state.captchaConfig = { enabled: true, region: "cn", prefix: "x", scene_id: "s", captcha_supplier: "aliyun" }
+      state.oauthState = "state-123"
+      state.oauthCode = "code-ok"
+      state.oauthUrlCode = 0
+      state.oauthUrl = ""
+      state.oauthPorts = [18432, 19654, 19723, 53699]
+      state.oauthAccess = jwt(Math.floor(Date.now() / 1000) + 3600, "intl-1001", "1".repeat(64))
+      state.oauthRefresh = "intl-refresh-1"
+      state.oauthUserId = "intl-1001"
+      state.oauthUserName = ""
+      state.profileStatus = 0
+      state.profileEmail = "tester@example.com"
+      state.profileCalls = 0
+      state.lastProfileHeaders = null
+      state.lastProfileBody = null
+      state.oauthCalls = []
     },
   }
+  return state
+}
+
+export function fakeAutoClaw() {
+  const state = makeState("cn")
+  const intlState = makeState("intl")
 
   // every account-domain request must carry the client's fingerprint: the
   // sign is recomputed from the appId it names and the timestamp it sent
@@ -202,12 +294,20 @@ export function fakeAutoClaw() {
     const sign = headers.get("x-auth-sign") ?? ""
     if (appId !== APP_ID) return false
     const expect = createHash("md5").update(`${appId}&${ts}&${APP_KEY}`).digest("hex")
-    return sign === expect
+    if (sign !== expect) return false
+    // the real intl gateway's WAF answers Bun's own User-Agent with 405
+    // (measured 2026-12-12): guard the client UA so a regression fails here
+    // rather than as a mystery 405 on real sign-ins
+    const ua = headers.get("user-agent") ?? ""
+    return ua !== "" && !/^Bun\//.test(ua)
   }
 
-  const server = Bun.serve({
-    port: 0,
-    async fetch(req) {
+  // one request against one deployment's state. `kind` is "cn" or "intl": the
+  // two answer differently only where the vendor does (task-list shape and
+  // task ids/rewards, the absent subscribe route, the catalog, wallet labels).
+  async function handle(req, state, kind) {
+    const intl = kind === "intl"
+    {
       const url = new URL(req.url)
       const path = url.pathname
       const signed = signedOk(req.headers)
@@ -303,11 +403,7 @@ export function fakeAutoClaw() {
         if (path === "/agent-assetmgr/api/v2/wallets") {
           const readIndex = state.walletCalls++
           if (state.walletStatus) return json(state.walletStatus, { code: 500_000, msg: "内部错误" })
-          const wallets = state.walletRows ?? [
-            { public_wallet_type: "daily", display_name: "赠送积分", balance: 200, display: true, priority: 1 },
-            { public_wallet_type: "long_term", display_name: "通用积分", balance: 12500, display: true, priority: 3 },
-            { public_wallet_type: "hidden", display_name: "隐藏", balance: 999, display: false, priority: 2 },
-          ]
+          const wallets = state.walletRows ?? CN_WALLETS
           // a staged balance sequence wins over the fixed total (the last value
           // repeats once the sequence is exhausted)
           const seq = state.walletSequence
@@ -351,13 +447,22 @@ export function fakeAutoClaw() {
         }
 
         if (path === "/agentpay/v1/assistant/subscribe-info") {
+          state.subscribeCalls++
+          // the 国际版 does not mount a subscription route (the 国内版 path 404s
+          // on its host too, measured 2026-12-12); the plugin must not call it
+          if (intl) return json(404, { code: 400_001, msg: "no route" })
           return json(200, { code: 0, msg: "ok", data: { subscribeInfo: { productName: "Coding Plan", status: "active" } } })
         }
 
         if (path === "/autoclaw-proxy/proxy/autoclaw-task-complete") {
           state.taskCalls.push(body)
           const id = body.task_id
-          if (id !== "daily_signin" && id !== "daily_inspiration_center") return json(200, { code: 400_001, msg: "参数错误" })
+          const ids = intl ? INTL_TASK_IDS : CN_TASK_IDS
+          if (!ids.includes(id)) return json(200, { code: 400_001, msg: "参数错误" })
+          const signinReward = intl ? INTL_SIGNIN_REWARD : CN_SIGNIN_REWARD
+          // the 国际版's two extra tasks are informational: completed, unpaid
+          if (id === "invite_friends" || id === "upgrade_pc_app")
+            return json(200, { code: 0, msg: "ok", data: { already_completed: true, reward_points: 0, success: false, task_id: id } })
           // each task has its own idempotent state and its own failure switch;
           // the plugin only presses daily_signin (the inspiration center is
           // retired: answered already_completed, never paid)
@@ -371,7 +476,7 @@ export function fakeAutoClaw() {
           if (state.signinDone)
             return json(200, { code: 0, msg: "ok", data: { already_completed: true, reward_points: 0, success: false, task_id: id } })
           state.signinDone = true
-          return json(200, { code: 0, msg: "ok", data: { already_completed: false, reward_points: 200, success: true, task_id: id } })
+          return json(200, { code: 0, msg: "ok", data: { already_completed: false, reward_points: signinReward, success: true, task_id: id } })
         }
 
         if (path === "/autoclaw-proxy/proxy/autoclaw-task-list") {
@@ -379,6 +484,17 @@ export function fakeAutoClaw() {
           if (state.taskListMode === "error") return json(500, { code: 500_000, msg: "内部错误" })
           if (state.taskListMode === "quota") return json(403, { code: 810_000, message: "GLM-5.3 免费额度已用完，请升级会员" })
           if (state.taskListMode === "banned") return json(403, { code: 410_004, message: "The account has been banned" })
+          // the 国际版 answers the task list as a bare array (measured
+          // 2026-12-12); the 国内版 keeps the `{code, data}` envelope
+          if (intl) {
+            if (state.taskListMode === "empty") return json(200, [])
+            return json(200, [
+              { task_id: "daily_signin", status: state.signinDone ? "completed" : "active", reward_points: INTL_SIGNIN_REWARD },
+              { task_id: "daily_inspiration_center", status: "completed", reward_points: 200, display: false, client_triggered: true },
+              { task_id: "invite_friends", status: "active", reward_points: 1000 },
+              { task_id: "upgrade_pc_app", status: "active", reward_points: 500 },
+            ])
+          }
           if (state.taskListMode === "empty") return json(200, { code: 0, msg: "ok", data: [] })
           return json(200, {
             code: 0,
@@ -480,6 +596,72 @@ export function fakeAutoClaw() {
           })
         }
 
+        // ── the 国际版's web OAuth ────────────────────────────────────────
+        // Signed like every account-domain call (the plugin has no token
+        // before step ④). The captcha receipt is required by step ② only.
+        if (path === "/userapi/overseasv1/oauth-captcha-config") {
+          state.oauthCalls.push({ path, body })
+          return json(200, { code: 0, msg: "ok", data: state.captchaConfig })
+        }
+
+        const oauthMatch = path.match(/^\/userapi\/overseasv1\/(zai|google)-oauth-(url|login)$/)
+        if (oauthMatch) {
+          const vendor = oauthMatch[1]
+          const kind = oauthMatch[2]
+          state.oauthCalls.push({ path, body })
+          if (kind === "url") {
+            const captcha = String(body.ali_captcha_verify_param ?? "").trim()
+            // the vendor validates the captcha well before the callback URI,
+            // so a missing receipt is 631002 regardless of everything else
+            if (!captcha) return json(200, { code: 631_002, msg: "当前版本已停止服务，请前往官网下载最新版" })
+            if (state.oauthUrlCode) return json(200, { code: state.oauthUrlCode, msg: "审核失败" })
+            let navigate
+            try {
+              navigate = new URL(String(body.navigate_uri ?? ""))
+            } catch {
+              return json(200, { code: 400_001, msg: "参数错误" })
+            }
+            if (navigate.protocol !== "http:" || navigate.hostname !== "localhost")
+              return json(200, { code: 400_001, msg: "参数错误" })
+            if (!state.oauthPorts.includes(Number(navigate.port))) return json(200, { code: 400_001, msg: "参数错误" })
+            if (navigate.pathname !== `/auth/callback-${vendor}`) return json(200, { code: 400_001, msg: "参数错误" })
+            const url = state.oauthUrl || `https://auth.example.test/oauth?state=${encodeURIComponent(state.oauthState)}`
+            return json(200, { code: 0, msg: "ok", data: { oauth_url: url } })
+          }
+          if (String(body.state ?? "") !== state.oauthState) return json(200, { code: 631_001, msg: "User login error" })
+          if (body.code !== state.oauthCode) return json(200, { code: 631_001, msg: "User login error" })
+          return json(200, {
+            code: 0,
+            msg: "ok",
+            data: {
+              access_token: state.oauthAccess,
+              refresh_token: state.oauthRefresh,
+              user_id: state.oauthUserId,
+              // the real 国际版 answers its server default `"None"`; a case can
+              // stage a real name to prove the profile read is skipped
+              user_name: state.oauthUserName || (intl ? "None" : "Intl User"),
+              first_login: false,
+            },
+          })
+        }
+
+        // the 国际版's account profile: the display-name fallback after the
+        // login's `user_name: "None"`. Only the 国际版 mounts it.
+        if (intl && path === "/userapi/v1/user-profile") {
+          state.profileCalls++
+          state.lastProfileHeaders = Object.fromEntries(req.headers)
+          state.lastProfileBody = body
+          if (state.lastAuthHeader !== `Bearer ${state.oauthAccess}`)
+            return json(401, { code: 410_000, msg: "登录态已失效" })
+          if (body.source_id !== "autoclaw" || !body.device_id) return json(200, { code: 400_001, msg: "参数错误" })
+          if (state.profileStatus) return json(state.profileStatus, { code: 500_000, msg: "内部错误" })
+          return json(200, {
+            code: 0,
+            msg: "ok",
+            data: { user_id: state.oauthUserId, user_name: "None", email: state.profileEmail },
+          })
+        }
+
         return json(404, { code: 400_001, msg: "no route" })
       }
 
@@ -487,14 +669,7 @@ export function fakeAutoClaw() {
       if (path === "/autoclaw-proxy/proxy/autoclaw-model-config") {
         if (!signed) return json(401, { code: 400_002, msg: "签名校验失败" })
         state.catalogCalls++
-        return json(200, {
-          models: [
-            { id: "zaicoding_glm-5.3", name: "GLM-5.3", reasoning: true, input: ["text"], contextWindow: 1048576, maxTokens: 307200, creditConsumptionLevel: "低" },
-            { id: "zai_glm-5.3-flash", name: "GLM-5.3-Flash", reasoning: true, input: ["text", "image"], contextWindow: 1048576, maxTokens: 131072, creditConsumptionLevel: "中" },
-            { id: "zai_auto", name: "Auto", reasoning: true, input: ["text", "image"] },
-            { id: "zai_auto-fast", name: "Auto Fast", reasoning: true, input: ["text"] },
-          ],
-        })
+        return json(200, { models: intl ? INTL_CATALOG : CN_CATALOG })
       }
 
       if (path === "/autoclaw-proxy/proxy/autoclaw/chat/completions") {
@@ -529,14 +704,28 @@ export function fakeAutoClaw() {
       }
 
       return json(404, { message: "no route" })
-    },
-  })
+    }
+  }
+
+  // two servers, one per deployment: each keeps its own state and port, and a
+  // test points each region's env at its own base
+  const listen = (state, kind) => {
+    const server = Bun.serve({ port: 0, fetch: (req) => handle(req, state, kind) })
+    const base = `http://127.0.0.1:${server.port}`
+    return { server, base, proxyBase: `${base}/autoclaw-proxy/proxy/autoclaw` }
+  }
+  const cn = listen(state, "cn")
+  const intl = listen(intlState, "intl")
 
   return {
-    server,
+    server: cn.server,
     state,
-    base: `http://127.0.0.1:${server.port}`,
-    proxyBase: `http://127.0.0.1:${server.port}/autoclaw-proxy/proxy/autoclaw`,
+    base: cn.base,
+    proxyBase: cn.proxyBase,
+    intlServer: intl.server,
+    intlState,
+    intlBase: intl.base,
+    intlProxyBase: intl.proxyBase,
     jwt,
   }
 }

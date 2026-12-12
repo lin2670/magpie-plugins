@@ -48,6 +48,7 @@
 
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { homedir } from "node:os"
 import { dirname } from "node:path"
 
@@ -81,29 +82,101 @@ async function agent2apiAccounts(providerId) {
   }
 }
 
-const ID = "autoclaw"
-const NAME = "AutoClaw 国内版"
+// ── the regions ────────────────────────────────────────────────────────────
+//
+// Everything the vendor's two deployments disagree on lives in one region
+// object; `makeAutoClawPlugin(region, …)` reads only from it. CN_REGION keeps
+// every value the module had before the split, so the 国内版 plugin behaves
+// exactly as it did. INTL_REGION differs only where the deployment does: the
+// z.ai / Google web sign-in, the bare-array task list, no subscription route,
+// no web entry and the glm-5.4 catalog.
 
-// renew the token this long before its end (agent2api's proactive margin)
-const REFRESH_LEAD = 5 * 60_000
-
-// the two sites, each overridable through the same env vars agent2api reads.
-// The LLM proxy base *includes* the trailing `/autoclaw`; the catalog hangs
-// off the same host one level up (`.../proxy/autoclaw-model-config`).
+// the LLM proxy base *includes* the trailing `/autoclaw`; the catalog hangs
+// off the same host one level up (`.../proxy/autoclaw-model-config`). Each
+// site is overridable through the same env vars agent2api reads, prefixed by
+// the region's `envPrefix`.
 const env = (name, fallback) => {
   const v = process.env[name]?.trim()
   return v ? v.replace(/\/+$/, "") : fallback
 }
-const CN_HOST = "https://autoglm-acceleration-api.zhipuai.cn"
-const userapiBase = () => env("AUTOCLAW_USERAPI_BASE_URL", CN_HOST)
-const upstreamBase = () => env("AUTOCLAW_UPSTREAM_BASE_URL", `${CN_HOST}/autoclaw-proxy/proxy/autoclaw`)
 
-// the web app. The browser's checkToken() reads `?autoglm_token=`, Bearer-izes
-// it and stores it as the web session, so the access token this plugin keeps is
-// already a password-less web entry (the vendor's own invite links carry it).
-const CN_WEB_HOST = "https://autoglm.zhipuai.cn"
-const webBase = () => env("AUTOCLAW_WEB_BASE_URL", CN_WEB_HOST)
-const webEntryUrl = (access) => `${webBase()}/?autoglm_token=${encodeURIComponent(stripBearer(access))}`
+export const CN_REGION = Object.freeze({
+  id: "autoclaw",
+  name: "AutoClaw 国内版",
+  host: "https://autoglm-acceleration-api.zhipuai.cn",
+  envPrefix: "AUTOCLAW_",
+  // the web app. The browser's checkToken() reads `?autoglm_token=`, Bearer-izes
+  // it and stores it as the web session, so the access token this plugin keeps is
+  // already a password-less web entry (the vendor's own invite links carry it).
+  webHost: "https://autoglm.zhipuai.cn",
+  // the domestic account domain, tried after the configured userapi base fails
+  userInfoAltHost: "https://autoglm-api.zhipuai.cn",
+  // the client fingerprint the account domain signs with (appId/appKey are
+  // baked into the AutoClaw client, not user secrets)
+  authAppId: "100003",
+  authAppKey: "38d2391985e2369a5fb8227d8e6cd5e5",
+  // `X-Version` on account-domain requests: the upstream version-gates the model
+  // catalog on it (a stale value silently shrinks the list)
+  clientVersion: "1.18.5",
+  // `X-Version` on the LLM proxy (the desktop app version the client reports)
+  desktopAppVersion: "1.17.8",
+  clientLang: "zh-CN",
+  clientChannel: "official",
+  // the subscription read: the 国内版 answers it, so `plan` could come from
+  // there if it were ever needed
+  subscribePath: "/agentpay/v1/assistant/subscribe-info",
+  // the 国内版 has the web app (web.mjs), so usage advertises the shortcut
+  supportsWebEntry: true,
+  // which static model table the fallbacks / the route resolver read
+  modelSet: "cn",
+  // no web OAuth: the 国内版 signs in with a phone code, an agent2api import
+  // or pasted tokens
+  oauthWebLogin: false,
+})
+
+export const INTL_REGION = Object.freeze({
+  id: "autoclaw-intl",
+  name: "AutoClaw 国际版",
+  host: "https://autoglm-api.autoglm.ai",
+  envPrefix: "AUTOCLAW_INTL_",
+  // the 国际版 web app is not integrated yet (web.mjs serves the 国内版 only)
+  webHost: "https://autoglm-api.autoglm.ai",
+  userInfoAltHost: "https://autoglm-api.autoglm.ai",
+  // the signed appId/appKey are the same pair in both deployments (agent2api
+  // region.rs); the 国际版 gateway answered signed requests with it on
+  // 2026-12-12, so this is measured, not copied
+  authAppId: "100003",
+  authAppKey: "38d2391985e2369a5fb8227d8e6cd5e5",
+  // measured 2026-12-12: the 国际版 catalog / task / wallet routes answer with
+  // the client's 1.18.5 version header and the `official` channel
+  clientVersion: "1.18.5",
+  // the LLM proxy's desktop version: not probed on the 国际版 (the forwarding
+  // path is region-agnostic and the probe used the account routes only), so
+  // the 国内版 value stays until a mismatch shows
+  desktopAppVersion: "1.17.8",
+  // the account routes the probe exercised answered with these two as well
+  clientLang: "zh-CN",
+  clientChannel: "official",
+  // the 国际版 does not mount a subscribe-info route (the 国内版 path answers
+  // 404 here and so would `/oversea-subscribe-info`); no subscription read,
+  // and `plan` is the region name
+  subscribePath: null,
+  // Q15: no web app in the first version, so usage must not advertise the
+  // 网页版快捷登录 window
+  supportsWebEntry: false,
+  // the 国际版 catalog ships glm-5.4 (probed 2026-12-12)
+  modelSet: "intl",
+  // the z.ai / Google web OAuth (see the oauth section below)
+  oauthWebLogin: true,
+})
+
+const userapiBase = (region = CN_REGION) => env(`${region.envPrefix}USERAPI_BASE_URL`, region.host)
+const upstreamBase = (region = CN_REGION) =>
+  env(`${region.envPrefix}UPSTREAM_BASE_URL`, `${region.host}/autoclaw-proxy/proxy/autoclaw`)
+
+const webBase = (region = CN_REGION) => env(`${region.envPrefix}WEB_BASE_URL`, region.webHost)
+const webEntryUrl = (access, region = CN_REGION) =>
+  `${webBase(region)}/?autoglm_token=${encodeURIComponent(stripBearer(access))}`
 // the usage window that points at the link (host.js has no url field: `display`
 // is the only always-visible slot, and `aside` keeps it out of availability).
 // Since 0.5.0 the display is a fixed hint instead of the link itself: the GUI
@@ -116,23 +189,14 @@ const webEntryHintText = "打开网页版：bunx magpie-autoclaw-cn-auth web"
 // the config base: the desktop client slices the proxy base at its last
 // `/proxy/` and re-appends it, dropping the tail `/autoclaw` (agent2api
 // catalog::config_base_url)
-function configBase() {
-  const base = upstreamBase()
+function configBase(region = CN_REGION) {
+  const base = upstreamBase(region)
   const at = base.lastIndexOf("/proxy/")
   return at < 0 ? `${base}/` : base.slice(0, at + "/proxy/".length)
 }
 
-// the client fingerprint the account domain signs with (appId/appKey are
-// baked into the AutoClaw client, not user secrets)
-const AUTH_APP_ID = "100003"
-const AUTH_APP_KEY = "38d2391985e2369a5fb8227d8e6cd5e5"
-// `X-Version` on account-domain requests: the upstream version-gates the model
-// catalog on it (a stale value silently shrinks the list)
-const CLIENT_VERSION = "1.18.5"
-// `X-Version` on the LLM proxy (the desktop app version the client reports)
-const DESKTOP_APP_VERSION = "1.17.8"
-const CLIENT_LANG = "zh-CN"
-const CLIENT_CHANNEL = "official"
+// renew the token this long before its end (agent2api's proactive margin)
+const REFRESH_LEAD = 5 * 60_000
 const platformTm = () => (process.platform === "darwin" ? "mac" : "win")
 
 // login business codes (agent2api login.rs describe_login_error)
@@ -187,9 +251,7 @@ const DESKTOP_UA = "AutoClaw/2.2.0 (win-x64)"
 const DESKTOP_VERSION = "2.2.0"
 const DESKTOP_TM = "win-x64"
 const DESKTOP_CHANNEL = "AutoClaw20"
-// the domestic account domain, tried after the configured userapi base fails
-const USER_INFO_ALT_HOST = "https://autoglm-api.zhipuai.cn"
-const userInfoAltBase = () => env("AUTOCLAW_USERINFO_ALT_BASE_URL", USER_INFO_ALT_HOST)
+const userInfoAltBase = (region = CN_REGION) => env(`${region.envPrefix}USERINFO_ALT_BASE_URL`, region.userInfoAltHost)
 
 // ── small helpers ──────────────────────────────────────────────────────────
 
@@ -254,23 +316,29 @@ async function bodyText(input, init) {
 // `X-Auth-Sign = md5("{appId}&{seconds}&{appKey}")`, lowercase hex. The account
 // domain keeps `X-Harness-Type: zcode` (measured 200 there); only the LLM proxy
 // must drop it.
-function userapiHeaders(token) {
+function userapiHeaders(token, region = CN_REGION) {
+  // the intl gateway's WAF answers Bun's own User-Agent ("Bun/1.4.5") with
+  // 405 and an Alibaba HTML error page on the overseasv1 login paths (any
+  // body size; measured 2026-12-12); every other UA passes. Say the client's
+  // own, as the vendor's desktop app does.
+  const userAgent = region.userAgent || `AutoClaw/2.5.3 (${platformTm() === "mac" ? "mac" : "win"}-x64)`
   const timestamp = String(Math.max(0, Math.floor(Date.now() / 1000)))
-  const sign = createHash("md5").update(`${AUTH_APP_ID}&${timestamp}&${AUTH_APP_KEY}`).digest("hex")
+  const sign = createHash("md5").update(`${region.authAppId}&${timestamp}&${region.authAppKey}`).digest("hex")
   const headers = {
     "Content-Type": "application/json",
     Accept: "*/*",
-    "X-Version": CLIENT_VERSION,
+    "X-Version": region.clientVersion,
     "X-Product": "autoclaw",
     "X-Client-Type": "pc",
     "X-Harness-Type": "zcode",
     "X-Tm": platformTm(),
-    "X-Lang": CLIENT_LANG,
-    "X-Channel": CLIENT_CHANNEL,
-    "X-Auth-Appid": AUTH_APP_ID,
+    "X-Lang": region.clientLang,
+    "X-Channel": region.clientChannel,
+    "X-Auth-Appid": region.authAppId,
     "X-Auth-TimeStamp": timestamp,
     "X-Auth-Sign": sign,
     "X-Trace-Id": randomUUID(),
+    "User-Agent": userAgent,
   }
   if (token) headers.authorization = `Bearer ${stripBearer(token)}`
   return headers
@@ -278,32 +346,37 @@ function userapiHeaders(token) {
 
 // the LLM proxy's headers: the client's brand headers + `X-Authorization`
 // (not `Authorization`), and **no** `X-Harness-Type`.
-function proxyHeaders(token, routeId) {
+function proxyHeaders(token, routeId, region = CN_REGION) {
+  // the same WAF rule as userapiHeaders: the intl chat proxy answers Bun's
+  // own User-Agent with 405 too (measured 2026-12-12: bare Bun UA → 405
+  // Alibaba HTML, client UA → 200 with a reply)
+  const userAgent = region.userAgent || `AutoClaw/2.5.3 (${platformTm() === "mac" ? "mac" : "win"}-x64)`
   return {
     "Content-Type": "application/json",
     Accept: "*/*",
     "X-Product": "autoclaw",
     "X-Client-Type": "pc",
     "X-Tm": platformTm(),
-    "X-Version": DESKTOP_APP_VERSION,
-    "X-Lang": CLIENT_LANG,
-    "X-Channel": CLIENT_CHANNEL,
+    "X-Version": region.desktopAppVersion,
+    "X-Lang": region.clientLang,
+    "X-Channel": region.clientChannel,
     x_trace_id: "autoclaw-desktop",
     "X-Authorization": `Bearer ${stripBearer(token)}`,
     "X-Request-Id": randomUUID(),
     "X-Request-Model": routeId,
+    "User-Agent": userAgent,
   }
 }
 
 // one signed request on the account domain (login / refresh / points /
 // check-in / catalog). Returns the parsed payload; throws on a transport or
 // HTTP-level failure.
-async function userapiRequest(method, path, { token = "", body, timeoutMs = REQUEST_TIMEOUT } = {}) {
-  const init = { method, headers: userapiHeaders(token), signal: AbortSignal.timeout(timeoutMs) }
+async function userapiRequest(method, path, { token = "", body, timeoutMs = REQUEST_TIMEOUT } = {}, region = CN_REGION) {
+  const init = { method, headers: userapiHeaders(token, region), signal: AbortSignal.timeout(timeoutMs) }
   if (body !== undefined) init.body = JSON.stringify(body)
   let res
   try {
-    res = await fetch(`${userapiBase()}${path}`, init)
+    res = await fetch(`${userapiBase(region)}${path}`, init)
   } catch (e) {
     throw new Error(`AutoClaw 请求失败：${e?.message ?? e}`)
   }
@@ -336,9 +409,9 @@ const codeOf = (payload) => {
 // application/json` — and **not** `X-Harness-Type` / `X-Client-Type` (this path
 // is parsed by code that knows nothing about magpie, so the plugin must look
 // like the desktop client).
-function checkinCardHeaders(token, requestId = randomUUID()) {
+function checkinCardHeaders(token, requestId = randomUUID(), region = CN_REGION) {
   const timestamp = String(Math.max(0, Math.floor(Date.now() / 1000)))
-  const sign = createHash("md5").update(`${AUTH_APP_ID}&${timestamp}&${AUTH_APP_KEY}`).digest("hex")
+  const sign = createHash("md5").update(`${region.authAppId}&${timestamp}&${region.authAppKey}`).digest("hex")
   const headers = {
     "Content-Type": "application/json",
     Accept: "application/json",
@@ -346,9 +419,9 @@ function checkinCardHeaders(token, requestId = randomUUID()) {
     "X-Version": CHECKIN_CARD_VERSION,
     "X-Product": "autoclaw",
     "X-Tm": "win",
-    "X-Lang": CLIENT_LANG,
-    "X-Channel": CLIENT_CHANNEL,
-    "X-Auth-Appid": AUTH_APP_ID,
+    "X-Lang": region.clientLang,
+    "X-Channel": region.clientChannel,
+    "X-Auth-Appid": region.authAppId,
     "X-Auth-TimeStamp": timestamp,
     "X-Auth-Sign": sign,
     "X-Request-ID": requestId,
@@ -361,12 +434,12 @@ function checkinCardHeaders(token, requestId = randomUUID()) {
 // one card request: the same transport and error shape as userapiRequest
 // (401 → expired, non-2xx → Error, unparseable → Error), with the client's
 // headers above
-async function checkinCardRequest(method, path, { token = "", body, timeoutMs = REQUEST_TIMEOUT } = {}) {
-  const init = { method, headers: checkinCardHeaders(token), signal: AbortSignal.timeout(timeoutMs) }
+async function checkinCardRequest(method, path, { token = "", body, timeoutMs = REQUEST_TIMEOUT } = {}, region = CN_REGION) {
+  const init = { method, headers: checkinCardHeaders(token, randomUUID(), region), signal: AbortSignal.timeout(timeoutMs) }
   if (body !== undefined) init.body = JSON.stringify(body)
   let res
   try {
-    res = await fetch(`${userapiBase()}${path}`, init)
+    res = await fetch(`${userapiBase(region)}${path}`, init)
   } catch (e) {
     throw new Error(`AutoClaw 请求失败：${e?.message ?? e}`)
   }
@@ -402,8 +475,8 @@ const positiveDays = (v) => {
 // — the caller must not guess or claim). `dayNotTurned` marks a card whose
 // server day is still behind the Beijing day: the claim must wait for it.
 // Transport errors throw (the caller degrades to "no card").
-async function readCheckinCard(token) {
-  const payload = await checkinCardRequest("GET", CHECKIN_CARD_PATH, { token })
+async function readCheckinCard(token, region = CN_REGION) {
+  const payload = await checkinCardRequest("GET", CHECKIN_CARD_PATH, { token }, region)
   if (codeOf(payload) !== 0) return null
   const data = payload?.data ?? {}
   const bizDate = String(data?.biz_date ?? "").trim()
@@ -444,9 +517,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // read the card back after a write: an expired sign-in still ends the whole
 // check-in, while any other failure is "no answer" — never a reason to drop a
 // credit the claim itself already reported
-async function readCardAfterWrite(token) {
+async function readCardAfterWrite(token, region = CN_REGION) {
   try {
-    return await readCheckinCard(token)
+    return await readCheckinCard(token, region)
   } catch (e) {
     if (e?.signIn === "expired" || e instanceof SignedOut) throw e
     return null
@@ -463,11 +536,11 @@ const readableCardStatus = (card) =>
 // All-replay means today's reward was already there — done, never a fresh +N.
 // A card that cannot be re-read keeps the claim's own amount (serverVerified
 // stays false): an unreadable read-back must never lose a real credit.
-async function verifyCardClaim(token, amount, allReplayed) {
-  let after = await readCardAfterWrite(token)
+async function verifyCardClaim(token, amount, allReplayed, region = CN_REGION) {
+  let after = await readCardAfterWrite(token, region)
   if (readableCardStatus(after) === "unclaimed") {
     await sleep(800)
-    after = await readCardAfterWrite(token)
+    after = await readCardAfterWrite(token, region)
   }
   const status = readableCardStatus(after)
   if (status === "claimed") {
@@ -487,8 +560,8 @@ async function verifyCardClaim(token, amount, allReplayed) {
 // the claim's own verdict was lost (transport error, malformed body, unknown
 // business code): one card read decides — claimed / processing / failed with the
 // reason. An unclaimed read here means the write never landed.
-async function reconcileCardClaim(token, reason) {
-  const after = await readCardAfterWrite(token)
+async function reconcileCardClaim(token, reason, region = CN_REGION) {
+  const after = await readCardAfterWrite(token, region)
   const status = readableCardStatus(after)
   if (status === "claimed") {
     const amount = after.claimed > 0 ? after.claimed : 0
@@ -503,13 +576,13 @@ async function reconcileCardClaim(token, reason) {
 // reason } | { kind:"failed", reason }. An expired sign-in throws (same
 // semantics as the task segment); every other result is either the response's
 // own verdict or, when that carries none, a card read-back.
-async function claimCheckinCard(token, idempotencyKey) {
+async function claimCheckinCard(token, idempotencyKey, region = CN_REGION) {
   let payload
   try {
-    payload = await checkinCardRequest("POST", CHECKIN_CLAIM_PATH, { token, body: { client_request_id: idempotencyKey } })
+    payload = await checkinCardRequest("POST", CHECKIN_CLAIM_PATH, { token, body: { client_request_id: idempotencyKey } }, region)
   } catch (e) {
     if (e?.signIn === "expired" || e instanceof SignedOut) throw e
-    return reconcileCardClaim(token, String(e?.message ?? e))
+    return reconcileCardClaim(token, String(e?.message ?? e), region)
   }
   const code = codeOf(payload)
   if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
@@ -521,9 +594,9 @@ async function claimCheckinCard(token, idempotencyKey) {
   if (code === CARD_NOT_ELIGIBLE_CODE) return { kind: "ineligible", reason }
   if (code === CARD_IDENTITY_UNAVAILABLE_CODE) return { kind: "failed", reason }
   // an unknown business code carries no verdict: read the card back
-  if (code !== 0) return reconcileCardClaim(token, reason)
+  if (code !== 0) return reconcileCardClaim(token, reason, region)
   const data = payload?.data
-  if (!data || typeof data !== "object") return reconcileCardClaim(token, "领取响应格式异常")
+  if (!data || typeof data !== "object") return reconcileCardClaim(token, "领取响应格式异常", region)
   const result = String(data?.result ?? "").trim()
   // partial: some items landed, the rest did not — report failed so the next
   // poll retries. The landed part is stated in the message but never counted as
@@ -532,11 +605,11 @@ async function claimCheckinCard(token, idempotencyKey) {
     const amount = claimedCardAmount(data)
     return { kind: "failed", reason: `部分到账${amount > 0 ? ` +${amount}` : ""}，其余稍后重试` }
   }
-  if (result !== "success") return reconcileCardClaim(token, `领取结果异常（${result || "无 result"}）`)
+  if (result !== "success") return reconcileCardClaim(token, `领取结果异常（${result || "无 result"}）`, region)
   const amount = claimedCardAmount(data)
   const items = Array.isArray(data?.items) ? data.items : []
   const allReplayed = items.length > 0 && items.every((item) => item?.replayed === true)
-  return verifyCardClaim(token, amount, allReplayed)
+  return verifyCardClaim(token, amount, allReplayed, region)
 }
 
 // the claim's idempotency key: stable per account per Beijing day, so magpie's
@@ -597,9 +670,9 @@ const refusalResponse = (status, message, signIn, type) =>
 // it is not read: the daily check-in is still the task-complete call below.
 // Returns null on a transport failure; otherwise { ok, code, msg } so a 401
 // carrying code 0 never counts as reached.
-async function callUserInfo(access, deviceId, base) {
+async function callUserInfo(access, deviceId, base, region = CN_REGION) {
   const timestamp = String(Math.max(0, Math.floor(Date.now() / 1000)))
-  const sign = createHash("md5").update(`${AUTH_APP_ID}&${timestamp}&${AUTH_APP_KEY}`).digest("hex")
+  const sign = createHash("md5").update(`${region.authAppId}&${timestamp}&${region.authAppKey}`).digest("hex")
   let res
   try {
     res = await fetch(`${base}${USER_INFO_PATH}`, {
@@ -611,11 +684,11 @@ async function callUserInfo(access, deviceId, base) {
         "X-Version": DESKTOP_VERSION,
         "X-Tm": DESKTOP_TM,
         "X-Product": "autoclaw",
-        "X-Auth-Appid": AUTH_APP_ID,
+        "X-Auth-Appid": region.authAppId,
         "X-Auth-TimeStamp": timestamp,
         "X-Auth-Sign": sign,
         "X-Trace-Id": randomBytes(8).toString("hex"),
-        "X-Lang": CLIENT_LANG,
+        "X-Lang": region.clientLang,
         "X-Channel": DESKTOP_CHANNEL,
         Authorization: `Bearer ${stripBearer(access)}`,
       },
@@ -631,16 +704,18 @@ async function callUserInfo(access, deviceId, base) {
 
 // the hosts user-info is tried on: the configured account base first, then the
 // domestic account domain (the one the community implementation measured)
-const userInfoBases = () => [...new Set([userapiBase(), userInfoAltBase()])]
+const userInfoBases = (region = CN_REGION) => [...new Set([userapiBase(region), userInfoAltBase(region)])]
 
 // GET the task list. Resolves an array (possibly empty) when the host answered,
-// null when it answered something unusable (5xx / non-envelope). 401/403 throw:
-// quota and ban carry signIn "kept", anything else is the sign-in (expired).
-async function callTaskList(access) {
+// null when it answered something unusable (5xx / non-envelope). The 国内版
+// wraps the array in `{code, data}`; the 国际版 returns the bare array. 401/403
+// throw: quota and ban carry signIn "kept", anything else is the sign-in
+// (expired).
+async function callTaskList(access, region = CN_REGION) {
   let res
   try {
-    res = await fetch(`${userapiBase()}${TASK_LIST_PATH}`, {
-      headers: userapiHeaders(access),
+    res = await fetch(`${userapiBase(region)}${TASK_LIST_PATH}`, {
+      headers: userapiHeaders(access, region),
       signal: AbortSignal.timeout(15_000),
     })
   } catch (e) {
@@ -658,6 +733,9 @@ async function callTaskList(access) {
   }
   if (!res.ok) return null
   const payload = await res.json().catch(() => null)
+  // the 国际版 answers the task list as a bare array (measured 2026-12-12); the
+  // 国内版 wraps it in `{code, data}`. Both shapes are the list itself.
+  if (Array.isArray(payload)) return payload
   const code = codeOf(payload)
   if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
   if (code != null && code !== 0) return null
@@ -671,15 +749,15 @@ async function callTaskList(access) {
 // signature) degrades to `/userapi/v1/agent-refresh` and is retried once.
 // The reply's `data.access_token` is the new token; `data.refresh_token`
 // replaces the old when non-empty.
-async function renewTokens(a) {
+async function renewTokens(a, region = CN_REGION) {
   const access = stripBearer(a?.access)
   const refresh = String(a?.refresh ?? "").trim()
   if (!refresh) throw expired("AutoClaw 登录态没有 refreshToken，无法续期（请重新登录）")
   const body = { refresh_token: refresh, source_id: "autoclaw" }
   if (a?.deviceId) body.device_id = a.deviceId
-  let payload = await userapiRequest("POST", "/userapi/v1/refresh", { token: access, body })
+  let payload = await userapiRequest("POST", "/userapi/v1/refresh", { token: access, body }, region)
   if (codeOf(payload) === REFRESH_FALLBACK_CODE) {
-    payload = await userapiRequest("POST", "/userapi/v1/agent-refresh", { token: access, body })
+    payload = await userapiRequest("POST", "/userapi/v1/agent-refresh", { token: access, body }, region)
   }
   const code = codeOf(payload)
   const data = payload?.data ?? {}
@@ -745,18 +823,18 @@ function describeLoginError(code, upstreamMsg) {
   }
 }
 
-async function sendCode(phone) {
+async function sendCode(phone, region = CN_REGION) {
   const deviceId = newDeviceId()
   const payload = await userapiRequest("POST", "/userapi/v1/agent-send-code", {
     body: { phone, source_id: "autoclaw", device_id: deviceId },
-  })
+  }, region)
   const code = codeOf(payload) ?? 0
   if (code !== 0) throw new Error(describeLoginError(code, payload?.msg))
   if (payload?.data?.result !== true) throw new Error("验证码发送失败，请稍后重试")
   return deviceId
 }
 
-async function loginWithCode(phone, code, deviceId) {
+async function loginWithCode(phone, code, deviceId, region = CN_REGION) {
   const payload = await userapiRequest("POST", "/userapi/v1/agent-login/", {
     body: {
       phone,
@@ -765,7 +843,7 @@ async function loginWithCode(phone, code, deviceId) {
       source_id: "autoclaw",
       device_id: deviceId || newDeviceId(),
     },
-  })
+  }, region)
   const status = codeOf(payload) ?? 0
   if (status !== 0) throw new Error(describeLoginError(status, payload?.msg))
   const data = payload?.data ?? {}
@@ -773,6 +851,612 @@ async function loginWithCode(phone, code, deviceId) {
   if (!access) throw new Error("登录成功但上游没有返回 access_token")
   return { access, refresh: stripBearer(data.refresh_token), phone }
 }
+
+// ── login (国际版: the z.ai / Google web OAuth) ────────────────────────────
+//
+// Ported from agent2api's providers/autoclaw/oauth.rs (the flow it measured
+// 2026-09-22). Four steps against the account domain, all signed with the
+// anonymous fingerprint (no token exists before step ④):
+//
+//   ① POST /userapi/overseasv1/oauth-captcha-config {} → the Aliyun slider's
+//      scene parameters; `enabled: false` means no slider is needed;
+//   ② POST /userapi/overseasv1/{zai|google}-oauth-url
+//        {source_id, device_id, navigate_uri, ali_captcha_verify_param}
+//      → the official consent page. Step ② *requires* a captcha receipt:
+//      without one the vendor answers 631002, with a bad one 630014. The
+//      vendor's own texts for those are misleading (631002 says "the current
+//      version is no longer served" — it is really "no risk check"), so the
+//      code tables below never pass them through;
+//   ③ the browser signs in there and is 302'd back to
+//      `{navigate_uri}?code=…&state=…`;
+//   ④ POST /userapi/overseasv1/{zai|google}-oauth-login
+//        {source_id, device_id, code, state, navigate_uri} → the token pair.
+//      Step ④ needs no captcha.
+//
+// The plugin never solves or emulates the captcha: the local guide page loads
+// the vendor's own AliyunCaptcha.js, the user drags the slider, and the page
+// forwards the opaque receipt string. `navigate_uri` must be
+// `http://localhost:{port}/auth/callback-{vendor}` with one of the four ports
+// the vendor's OAuth client has registered — z.ai checks the redirect URI
+// verbatim (Google is looser, but the plugin keeps one shape for both).
+const OAUTH_CAPTCHA_CONFIG_PATH = "/userapi/overseasv1/oauth-captcha-config"
+const OAUTH_VENDORS = ["zai", "google"]
+// the client's registered loopback ports, tried in this order. The official
+// AutoClaw client holds them while it runs, hence the 请先退出 hint.
+const OAUTH_CALLBACK_PORTS = [18432, 19654, 19723, 53699]
+// the vendor's own OAuth timeout (agent2api OVERSEA_OAUTH_*_TIMEOUT_MS)
+const OAUTH_REQUEST_TIMEOUT = 15_000
+// one sign-in session: no callback within this window fails it (spec Q12)
+const OAUTH_SESSION_TTL_MS = 10 * 60_000
+// the JWT gives no exp: the client's access tokens last 5 hours
+const OAUTH_DEFAULT_TTL = 5 * 3600e3
+const OAUTH_VENDOR_PATH = (vendor, kind) => `/userapi/overseasv1/${vendor}-oauth-${kind}`
+
+// the session length and the port list are test seams: a test sets them to a
+// few milliseconds / a pair of free ports instead of waiting ten minutes.
+// The guide page URL and the Host check always use the real constants.
+const oauthSettings = { sessionTtlMs: OAUTH_SESSION_TTL_MS, ports: OAUTH_CALLBACK_PORTS }
+
+// a callback Host header is this session's own loopback address
+const isLoopbackHost = (host, port) => {
+  const value = String(host ?? "").trim().toLowerCase()
+  return value === `127.0.0.1:${port}` || value === `localhost:${port}`
+}
+
+// step ①: the slider's scene parameters, passed through as received
+async function oauthCaptchaConfig(region) {
+
+  const payload = await userapiRequest("POST", OAUTH_CAPTCHA_CONFIG_PATH, { body: {}, timeoutMs: OAUTH_REQUEST_TIMEOUT }, region)
+  const code = codeOf(payload) ?? 0
+  if (code !== 0) throw new Error(describeOauthError(code, payload?.msg))
+  return payload?.data && typeof payload.data === "object" ? payload.data : {}
+}
+
+// the `state` the vendor put into the consent URL's query (the OAuth launch
+// reads it back to check the callback)
+function oauthUrlState(url) {
+  try {
+    return new URL(url).searchParams.get("state") ?? ""
+  } catch {
+    return ""
+  }
+}
+
+// OAuth business code → a message that says what to do. 631002 / 630014 are
+// the captcha family (the raw 631002 text blames the client version and is
+// wrong), 631001 is a spent / expired authorization code.
+function describeOauthError(code, upstreamMsg) {
+  switch (code) {
+    case 631_002:
+    case 630_014:
+      return "安全验证未通过（验证码缺少回执、已过期或未通过），请重新发起登录并完成验证"
+    case 631_001:
+      return "授权码无效或已过期，请重新发起登录"
+    case 400_001:
+      return "请求参数有误，请重新发起登录"
+    case 400_002:
+      return "请求签名校验失败（本机时钟可能有偏差），请校准系统时间后重试"
+    default:
+      return upstreamMsg?.trim() ? `登录失败：${upstreamMsg.trim()}` : `登录失败（上游 code=${code}）`
+  }
+}
+
+// step ②: the consent page URL. `receipt` is the Aliyun slider's opaque
+// verifyParam — forwarded verbatim, never parsed.
+async function oauthAuthorizeUrl(vendor, deviceId, navigateUri, receipt, region) {
+  if (!receipt.trim()) throw new Error("请先完成安全验证（验证码回执为空）")
+  const payload = await userapiRequest(
+    "POST",
+    OAUTH_VENDOR_PATH(vendor, "url"),
+    {
+      body: { source_id: "autoclaw", device_id: deviceId, navigate_uri: navigateUri, ali_captcha_verify_param: receipt.trim() },
+      timeoutMs: OAUTH_REQUEST_TIMEOUT,
+    },
+    region,
+  )
+  const code = codeOf(payload) ?? 0
+  if (code !== 0) throw new Error(describeOauthError(code, payload?.msg))
+  const url = String(payload?.data?.oauth_url ?? "").trim()
+  if (!url) throw new Error("上游没有返回授权页地址，请重试")
+  return url
+}
+
+// step ④: the authorization code → credentials
+async function oauthLogin(vendor, deviceId, code, state, navigateUri, region) {
+  const payload = await userapiRequest(
+    "POST",
+    OAUTH_VENDOR_PATH(vendor, "login"),
+    {
+      body: { source_id: "autoclaw", device_id: deviceId, code, state, navigate_uri: navigateUri },
+      timeoutMs: OAUTH_REQUEST_TIMEOUT,
+    },
+    region,
+  )
+  const status = codeOf(payload) ?? 0
+  if (status !== 0) throw new Error(describeOauthError(status, payload?.msg))
+  const data = payload?.data ?? {}
+  const access = stripBearer(data.access_token)
+  if (!access) throw new Error("登录成功但上游没有返回 access_token")
+  return {
+    access,
+    refresh: stripBearer(data.refresh_token),
+    userId: String(data.user_id ?? "").trim(),
+    name: String(data.user_name ?? "").trim(),
+  }
+}
+
+// the sign-in's display name. The 国际版 answers `user_name: "None"` (the
+// server's own default), so fall back to the account profile (`user_name`,
+// then the email's local part) and finally to `{vendor}-{userId first 8}`.
+// A failed profile read never blocks the sign-in: the fallback is enough.
+async function oauthDisplayName(result, deviceId, region) {
+  const name = String(result?.name ?? "").trim()
+  if (name && name !== "None") return name
+  const vendor = String(result?.vendor ?? "").trim() || "autoclaw"
+  const fallback = `${vendor}-${String(result?.userId ?? "").trim().slice(0, 8)}`
+  try {
+    const payload = await userapiRequest(
+      "POST",
+      "/userapi/v1/user-profile",
+      { token: result.access, body: { source_id: "autoclaw", device_id: deviceId }, timeoutMs: OAUTH_REQUEST_TIMEOUT },
+      region,
+    )
+    const data = payload?.data ?? {}
+    const profileName = String(data.user_name ?? "").trim()
+    if (profileName && profileName !== "None") return profileName
+    const email = String(data.email ?? "").trim()
+    const at = email.indexOf("@")
+    const local = at > 0 ? email.slice(0, at).trim() : ""
+    if (local) return local
+  } catch {}
+  return fallback
+}
+
+// the guide page the host's browser opens. It loads the vendor's official
+// captcha script and forwards the receipt; it holds no token and no secret.
+// Every step's failure is printed on the page in Chinese.
+function oauthGuideHtml(vendor) {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoClaw 国际版登录</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { margin: 0; padding: 40px 20px; }
+  main { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { line-height: 1.6; margin: 0 0 16px; }
+  .muted { opacity: .7; font-size: 13px; }
+  button.primary { font: inherit; padding: 10px 24px; border-radius: 8px; border: 0; background: #3b5bfd; color: #fff; cursor: pointer; }
+  button.primary:disabled { opacity: .45; cursor: default; }
+  #status.error { color: #c62828; }
+  #status.ok { color: #2e7d32; }
+  #captcha-host { margin: 12px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>登录 AutoClaw 国际版</h1>
+  <p>本次使用 ${vendor === "google" ? "Google" : "z.ai"} 账号。完成后浏览器会回到本页确认登录成功，之后可以关闭页面。</p>
+  <p id="status" class="muted">正在读取验证配置…</p>
+  <div id="captcha-host"></div>
+  <button id="continue" class="primary" type="button" disabled>继续授权</button>
+</main>
+<script>
+(() => {
+  "use strict"
+  const SDK_URL = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"
+  // the SDK needs a hidden trigger button; it is clicked programmatically
+  const ELEMENT_ID = "aliyun-captcha-element"
+  const BUTTON_ID = "aliyun-captcha-trigger"
+  // the client measured this: clicking before the SDK finished warming up
+  // pops an empty box, so the trigger waits this long after init
+  const WARMUP_MS = 2000
+  const SCRIPT_TIMEOUT_MS = 40000
+  const statusEl = document.getElementById("status")
+  const continueEl = document.getElementById("continue")
+  let receipt = ""
+
+  const say = (text, kind) => {
+    statusEl.textContent = text
+    statusEl.className = kind === "error" ? "error" : kind === "ok" ? "ok" : "muted"
+  }
+  const fail = (text) => {
+    continueEl.disabled = true
+    say(text || "操作失败，请刷新重试", "error")
+  }
+  const postJson = async (path, body) => {
+    const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) })
+    const payload = await res.json().catch(() => null)
+    if (!res.ok || !payload || payload.error) throw new Error(payload && payload.error ? payload.error : "请求失败（HTTP " + res.status + "）")
+    return payload
+  }
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  // the official SDK: inserted by a script element (AliyunCaptchaConfig must
+  // be set before the script runs, or the SDK talks to the wrong site)
+  const loadScript = (config) =>
+    new Promise((resolve, reject) => {
+      window.AliyunCaptchaConfig = { region: config.region, prefix: config.prefix }
+      const script = document.createElement("script")
+      script.async = true
+      script.src = SDK_URL
+      const timer = setTimeout(() => reject(new Error("timeout")), SCRIPT_TIMEOUT_MS)
+      script.onload = () => {
+        clearTimeout(timer)
+        if (typeof window.initAliyunCaptcha === "function") resolve()
+        else reject(new Error("no-init"))
+      }
+      script.onerror = () => {
+        clearTimeout(timer)
+        reject(new Error("load"))
+      }
+      document.head.appendChild(script)
+    })
+
+  const ensureElements = () => {
+    let host = document.getElementById(ELEMENT_ID)
+    if (!host) {
+      host = document.createElement("div")
+      host.id = ELEMENT_ID
+      host.style.position = "relative"
+      host.style.zIndex = "2147483000"
+      document.getElementById("captcha-host").appendChild(host)
+    }
+    let button = document.getElementById(BUTTON_ID)
+    if (!button) {
+      button = document.createElement("button")
+      button.id = BUTTON_ID
+      button.type = "button"
+      button.tabIndex = -1
+      button.setAttribute("aria-hidden", "true")
+      button.style.position = "fixed"
+      button.style.width = "1px"
+      button.style.height = "1px"
+      button.style.opacity = "0"
+      button.style.pointerEvents = "none"
+      button.style.overflow = "hidden"
+      document.body.appendChild(button)
+    }
+    return button
+  }
+
+  // the slider finished: the SDK hands back its opaque receipt. Forward it to
+  // the local server, which keeps it for the /open-auth call. The SDK reads the
+  // returned {captchaResult, bizResult} to decide whether to close the popup.
+  const acceptReceipt = async (param) => {
+    // the SDK hands back an opaque value: a string on most builds, a raw JSON
+    // object ({sceneId, certifyId, deviceToken, data}) on some — forward either
+    // as the text the vendor's field expects, never interpreted here
+    const value = typeof param === "string" ? param : param && typeof param === "object" ? JSON.stringify(param) : ""
+    if (!value) return { captchaResult: false, bizResult: false }
+    try {
+      await postJson("/captcha", { receipt: value })
+      receipt = value
+      continueEl.disabled = false
+      say("安全验证已完成，可以继续授权", "ok")
+      return { captchaResult: true, bizResult: true }
+    } catch (e) {
+      fail(e && e.message ? e.message : "安全验证失败，请重试")
+      return { captchaResult: true, bizResult: false }
+    }
+  }
+
+  const startCaptcha = async (config) => {
+    say("正在加载安全验证组件…")
+    try {
+      await loadScript(config)
+    } catch (e) {
+      fail("验证组件加载失败（网络或广告拦截），请刷新重试")
+      return
+    }
+    const button = ensureElements()
+    const initError = new Error("验证组件加载失败（网络或广告拦截），请刷新重试")
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(initError), SCRIPT_TIMEOUT_MS)
+      try {
+        window.initAliyunCaptcha({
+          SceneId: config.scene_id,
+          region: config.region,
+          prefix: config.prefix,
+          mode: "popup",
+          element: "#" + ELEMENT_ID,
+          button: "#" + BUTTON_ID,
+          captchaVerifyCallback: acceptReceipt,
+          onBizResultCallback: () => {},
+          getInstance: () => {
+            clearTimeout(timer)
+            resolve()
+          },
+          onError: () => {
+            clearTimeout(timer)
+            reject(initError)
+          },
+        })
+      } catch (e) {
+        clearTimeout(timer)
+        reject(initError)
+      }
+    })
+    say("请在弹出的窗口中完成滑块验证…")
+    // the client measured this: the SDK ignores a click until it has warmed up
+    // (~2 s after init), and an earlier one pops an empty captcha box
+    await sleep(WARMUP_MS)
+    button.click()
+  }
+
+  continueEl.addEventListener("click", async () => {
+    continueEl.disabled = true
+    say("正在获取授权页…")
+    try {
+      const { url } = await postJson("/open-auth", { receipt })
+      window.location.assign(url)
+    } catch (e) {
+      continueEl.disabled = false
+      fail(e && e.message ? e.message : "获取授权页失败，请重试")
+    }
+  })
+
+  ;(async () => {
+    let config
+    try {
+      const res = await fetch("/captcha-config")
+      config = await res.json()
+      if (!res.ok || !config || config.error) throw new Error(config && config.error ? config.error : "请求失败（HTTP " + res.status + "）")
+    } catch (e) {
+      fail(e && e.message ? e.message : "读取验证配置失败，请刷新重试")
+      return
+    }
+    if (config.enabled !== true) {
+      say("无需安全验证，点击下方按钮继续", "ok")
+      continueEl.disabled = false
+      return
+    }
+    startCaptcha(config).catch((e) => fail(e && e.message ? e.message : "验证组件加载失败（网络或广告拦截），请刷新重试"))
+  })()
+})()
+</script>
+</body>
+</html>`
+}
+
+// a plain one-paragraph page (the callback's verdict, a rejection, an error)
+function oauthNoticeHtml(title, detail) {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>AutoClaw 国际版登录</title>
+<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:60px auto;padding:0 20px;line-height:1.6}h1{font-size:20px}</style>
+</head><body><h1>${title}</h1><p>${detail}</p></body></html>`
+}
+
+// the local loopback service of one sign-in session. One session at a time:
+// it binds 127.0.0.1 on the first free registered port, serves the guide page
+// and its routes, and closes on the accepted callback, an error, a timeout or
+// an explicit abort — every path ends with the port released.
+function startOauthSession({ region, vendor, deviceId, redirectUri, sessionTtlMs, ports }) {
+  let authUrl = null // step ②'s URL
+  let receipt = "" // the Aliyun verifyParam the page forwarded
+  let savedState = null // the `state` read out of step ②'s URL
+  let settled = false
+  let server = null
+  let port = 0
+  let timer = 0
+  let resolveDone
+  const done = new Promise((resolve) => (resolveDone = resolve))
+
+  // stop listening and drop every open connection: close() alone leaves
+  // keep-alive sockets (Bun's fetch) alive, and on Windows a closing listener
+  // can still answer a newly started session's port for a moment — a zombie
+  // listener must never complete a later session's sign-in
+  const shutdown = () => {
+    const held = server
+    server = null
+    if (!held) return
+    try {
+      held.closeAllConnections?.()
+    } catch {}
+    try {
+      held.close()
+    } catch {}
+  }
+
+  // the session's verdict, timer and listener in one place: every path
+  // (callback, error, timeout, abort) settles exactly once and frees the port
+  const settle = (result) => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    shutdown()
+    resolveDone(result)
+  }
+
+  const finish = async (code, state) => {
+    try {
+      const got = await oauthLogin(vendor, deviceId, code, state, redirectUri, region)
+      settle({ ok: true, ...got })
+    } catch (e) {
+      settle({ ok: false, error: String(e?.message ?? e) })
+    }
+  }
+
+  const readJson = async (req) => {
+    let text = ""
+    try {
+      for await (const chunk of req) {
+        text += chunk
+        if (text.length > 1e6) return null
+      }
+      return text.trim() ? JSON.parse(text) : null
+    } catch {
+      return null
+    }
+  }
+
+  const handle = async (req, res) => {
+      const host = req.headers.host
+    const send = (status, body, type) => {
+      if (res.headersSent || res.writableEnded) return
+      res.writeHead(status, { "content-type": type ?? "application/json; charset=utf-8", "cache-control": "no-store" })
+      res.end(typeof body === "string" ? body : JSON.stringify(body))
+    }
+    // a settled session is over even if its listener is still winding down
+    if (settled) return send(410, { error: "登录已结束，请重新发起登录" })
+    if (!isLoopbackHost(host, port)) return send(403, { error: "只接受本机访问" })
+    // deliver the body, then end the session (closing connections first would
+    // reset the response the caller is waiting for)
+    const sendThenSettle = (status, body, result) => {
+      res.once("finish", () => settle(result))
+      res.once("close", () => settle(result))
+      send(status, body)
+    }
+    const url = new URL(req.url ?? "/", `http://${host}`)
+    const path = url.pathname
+
+    if (path === "/") {
+      if (req.method !== "GET") return send(405, { error: "方法不允许" })
+      return send(200, oauthGuideHtml(vendor), "text/html; charset=utf-8")
+    }
+
+    if (path === "/captcha-config") {
+      if (req.method !== "GET") return send(405, { error: "方法不允许" })
+      try {
+        return send(200, await oauthCaptchaConfig(region))
+      } catch (e) {
+        // the page shows the error; the session stays open so a refresh can
+        // retry ① (the vendor's config call is the only step a reload repeats)
+        return send(200, { error: String(e?.message ?? e) })
+      }
+    }
+
+    if (path === "/captcha" || path === "/open-auth") {
+      if (req.method !== "POST") return send(405, { error: "方法不允许" })
+      const body = await readJson(req)
+      if (body === null) return send(400, { error: "请求体必须是 JSON" })
+
+      if (path === "/captcha") {
+        const received = typeof body.receipt === "string" ? body.receipt.trim() : ""
+        if (!received) return send(400, { error: "验证码回执为空" })
+        receipt = received
+        return send(200, { ok: true })
+      }
+
+      if (!receipt) return send(400, { error: "请先完成安全验证" })
+      try {
+        authUrl = await oauthAuthorizeUrl(vendor, deviceId, redirectUri, receipt, region)
+      } catch (e) {
+        const error = String(e?.message ?? e)
+        return sendThenSettle(200, { error }, { ok: false, error })
+      }
+      const state = oauthUrlState(authUrl)
+      if (!state) {
+        const error = "上游授权页地址缺少 state，已取消登录"
+        return sendThenSettle(200, { error }, { ok: false, error })
+      }
+      savedState = state
+      return send(200, { url: authUrl })
+    }
+
+    if (path === `/auth/callback-${vendor}`) {
+      if (req.method !== "GET") return send(405, { error: "方法不允许" })
+      const code = String(url.searchParams.get("code") ?? "").trim()
+      const state = String(url.searchParams.get("state") ?? "")
+      const accepted = Boolean(code) && savedState !== null && state === savedState
+      // a rejected callback says so without ending the session: a later
+      // legitimate one must still be able to complete the sign-in
+      if (!accepted) return send(400, oauthNoticeHtml("回调校验失败", "回调校验失败，请回到引导页重试。"), "text/html; charset=utf-8")
+      send(200, oauthNoticeHtml("登录成功", "登录成功，可以关闭此页。"), "text/html; charset=utf-8")
+      return finish(code, state)
+    }
+
+    return send(404, { error: "没有这个地址" })
+  }
+
+  // bind the first free port; resolve once that port is listening, so the
+  // guide URL is never handed out before the server accepts it
+  const listen = () =>
+    new Promise((resolve, reject) => {
+      let index = 0
+      let lastError = null
+      const attempt = () => {
+        if (settled) return reject(new Error("登录已结束"))
+        const candidatePort = ports[index]
+        if (candidatePort == null) {
+          return reject(
+            Object.assign(new Error("回调端口均被占用，请先退出 AutoClaw 客户端后重试"), {
+              code: "EADDRINUSE_ALL",
+              lastError,
+            }),
+          )
+        }
+        index += 1
+        const candidate = createServer((req, res) => {
+          handle(req, res).catch(() => {
+            try {
+              res.writeHead(500, { "content-type": "application/json; charset=utf-8" })
+              res.end(JSON.stringify({ error: "处理请求失败" }))
+            } catch {}
+          })
+        })
+        const onError = (e) => {
+          candidate.removeListener("listening", onListening)
+          try {
+            candidate.close()
+          } catch {}
+          // a held port is the normal case (the desktop client is running)
+          if (e?.code === "EADDRINUSE" || e?.code === "EACCES") {
+            lastError = e
+            return attempt()
+          }
+          reject(e)
+        }
+        const onListening = () => {
+          candidate.removeListener("error", onError)
+          candidate.on("error", () => {})
+          server = candidate
+          port = candidatePort
+          resolve(candidatePort)
+        }
+        candidate.once("error", onError)
+        candidate.once("listening", onListening)
+        candidate.listen(candidatePort, "127.0.0.1")
+      }
+      attempt()
+    })
+
+  const start = async () => {
+    await listen()
+    if (settled) {
+      shutdown()
+      return port
+    }
+    redirectUri = redirectUri.replace("{port}", String(port))
+    timer = setTimeout(() => settle({ ok: false, error: "登录已超时，请重新发起登录" }), sessionTtlMs)
+    timer.unref?.()
+    return port
+  }
+
+  const wait = () => done
+  const abort = () => settle({ ok: false, error: "登录已取消" })
+
+  return {
+    start,
+    wait,
+    abort,
+    get port() {
+      return port
+    },
+    get state() {
+      return savedState
+    },
+    get authUrl() {
+      return authUrl
+    },
+  }
+}
+
+// the 国际版 guide page lives at {origin}/; `origin` is http://127.0.0.1:{port}
+const oauthGuideUrl = (port) => `http://127.0.0.1:${port}/`
 
 // ── model routing ──────────────────────────────────────────────────────────
 //
@@ -788,6 +1472,16 @@ const STATIC_MODELS = [
   { id: "glm-5.3", name: "GLM-5.3", routeId: "zaicoding_glm-5.3", reasoning: true, image: false, context: 1_048_576, output: 307_200 },
   { id: "glm-5.3-flash", name: "GLM-5.3-Flash", routeId: "zai_glm-5.3-flash", reasoning: true, image: true, context: 1_048_576, output: 131_072 },
 ]
+
+// the 国际版 catalog additionally ships glm-5.4 (probed 2026-12-12: route
+// `zai_glm-5.4`, reasoning, 1M context / 131072 output). The two shared models
+// stay so a catalog miss still offers the common routes.
+const INTL_STATIC_MODELS = [
+  ...STATIC_MODELS,
+  { id: "glm-5.4", name: "GLM-5.4", routeId: "zai_glm-5.4", reasoning: true, image: false, context: 1_048_576, output: 131_072 },
+]
+
+const staticModels = (region = CN_REGION) => (region.modelSet === "intl" ? INTL_STATIC_MODELS : STATIC_MODELS)
 
 const stripRoutePrefix = (routeId) => {
   for (const prefix of KNOWN_ROUTE_PREFIXES) if (routeId.startsWith(prefix)) return routeId.slice(prefix.length)
@@ -809,11 +1503,11 @@ const sameName = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? 
 // resolve a requested model name to its route (agent2api resolve_model_route,
 // non-strict): catalog entry (static, then the remote one) → known prefix →
 // route-id shape → the default route.
-function resolveRoute(raw, remoteEntries) {
+function resolveRoute(raw, remoteEntries, region = CN_REGION) {
   const name = String(raw ?? "").trim().replace(/^autoclaw\//, "")
   const fallback = { routeId: DEFAULT_ROUTE, bodyModel: stripRoutePrefix(DEFAULT_ROUTE), requested: name || DEFAULT_ROUTE }
   if (!name) return fallback
-  const catalog = [...STATIC_MODELS, ...(remoteEntries ?? [])]
+  const catalog = [...staticModels(region), ...(remoteEntries ?? [])]
   const hit = catalog.find((e) => sameName(e.id, name) || sameName(e.name, name) || sameName(e.routeId, name))
   if (hit) return { routeId: hit.routeId, bodyModel: stripRoutePrefix(hit.routeId), requested: name }
   for (const prefix of KNOWN_ROUTE_PREFIXES) {
@@ -1064,18 +1758,21 @@ function catalogModel(entry) {
 }
 
 // the static list magpie shows before (or without) the remote catalog
-const FALLBACK_MODELS = Object.fromEntries(
-  STATIC_MODELS.map((m) => [
-    m.id,
-    {
-      name: m.name,
-      reasoning: true,
-      tool_call: true,
-      limit: { context: m.context, output: m.output },
-      ...(m.image ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
-    },
-  ]),
-)
+const modelsFallback = (models) =>
+  Object.fromEntries(
+    models.map((m) => [
+      m.id,
+      {
+        name: m.name,
+        reasoning: true,
+        tool_call: true,
+        limit: { context: m.context, output: m.output },
+        ...(m.image ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+      },
+    ]),
+  )
+const FALLBACK_MODELS = modelsFallback(STATIC_MODELS)
+const fallbackModels = (region = CN_REGION) => (region.modelSet === "intl" ? modelsFallback(INTL_STATIC_MODELS) : FALLBACK_MODELS)
 
 // ── chat reply model rewrite ───────────────────────────────────────────────
 //
@@ -1266,11 +1963,11 @@ function campaignBreakdown(entries, now = Date.now()) {
 // one request, no paging. Resolves the entries array (possibly empty: really no
 // activity history) or null (protocol change: entries not an array). Throws on
 // a transport/HTTP/envelope failure so the cache treats it as "not cached".
-async function fetchCampaignLedger(access) {
+async function fetchCampaignLedger(access, region = CN_REGION) {
   let res
   try {
-    res = await fetch(`${userapiBase()}${CAMPAIGN_LEDGER_PATH}`, {
-      headers: userapiHeaders(access),
+    res = await fetch(`${userapiBase(region)}${CAMPAIGN_LEDGER_PATH}`, {
+      headers: userapiHeaders(access, region),
       signal: AbortSignal.timeout(8_000),
     })
   } catch (e) {
@@ -1335,9 +2032,9 @@ function todayActivityReward(entries, now = Date.now()) {
 // the check-in's live read: a check-in happens once a day, so the ledger must
 // be fresh (the display cache would answer with a pre-payout snapshot). A
 // failed read is null = unknown — never a failed check-in.
-async function readCampaignForCheckin(access) {
+async function readCampaignForCheckin(access, region = CN_REGION) {
   try {
-    return await fetchCampaignLedger(access)
+    return await fetchCampaignLedger(access, region)
   } catch {
     return null
   }
@@ -1441,8 +2138,8 @@ function diffIncomePoints(beforeCounts, afterEntries) {
 
 // the total wallet balance (v2 `total_balance`), null when unreadable; an auth
 // failure is still expired
-async function readCheckinBalance(access) {
-  const payload = await userapiRequest("GET", WALLETS_PATH, { token: access })
+async function readCheckinBalance(access, region = CN_REGION) {
+  const payload = await userapiRequest("GET", WALLETS_PATH, { token: access }, region)
   const code = codeOf(payload)
   if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，请重新登录")
   if (code !== 0) return null
@@ -1451,11 +2148,11 @@ async function readCheckinBalance(access) {
 
 // the income-only ledger's entries (a live read, never the display cache); a
 // 401 / auth code is expired, any other failure is a plain error
-async function fetchIncomeEntries(access) {
+async function fetchIncomeEntries(access, region = CN_REGION) {
   let res
   try {
-    res = await fetch(`${userapiBase()}${INCOME_LEDGER_PATH}`, {
-      headers: userapiHeaders(access),
+    res = await fetch(`${userapiBase(region)}${INCOME_LEDGER_PATH}`, {
+      headers: userapiHeaders(access, region),
       signal: AbortSignal.timeout(8_000),
     })
   } catch (e) {
@@ -1472,8 +2169,8 @@ async function fetchIncomeEntries(access) {
 
 // one snapshot of both reads. Any non-auth failure is null = "could not read"
 // (the check is never allowed to fail the sign-in); an expired sign-in throws.
-async function readCreditSnapshot(access) {
-  const [balRes, incRes] = await Promise.allSettled([readCheckinBalance(access), fetchIncomeEntries(access)])
+async function readCreditSnapshot(access, region = CN_REGION) {
+  const [balRes, incRes] = await Promise.allSettled([readCheckinBalance(access, region), fetchIncomeEntries(access, region)])
   for (const settled of [balRes, incRes]) {
     if (settled.status === "rejected" && (settled.reason?.signIn === "expired" || settled.reason instanceof SignedOut))
       throw settled.reason
@@ -1485,10 +2182,10 @@ async function readCreditSnapshot(access) {
 }
 
 // one after-write observation → confirmed{points} | notObserved | unavailable
-async function observeCreditArrival(access, before) {
+async function observeCreditArrival(access, before, region = CN_REGION) {
   // nothing was readable before the write: there is no baseline to diff
   if (before.balance == null && before.income == null) return { kind: "unavailable" }
-  const after = await readCreditSnapshot(access)
+  const after = await readCreditSnapshot(access, region)
   const ledgerGain =
     before.income && after.income ? diffIncomePoints(before.income.counts, after.income.entries) : 0
   if (ledgerGain > 0) return { kind: "confirmed", points: ledgerGain }
@@ -1685,7 +2382,10 @@ function balanceObserve(key, total) {
 
 // ── the plugin ─────────────────────────────────────────────────────────────
 
-export async function AutoClawAuthPlugin({ client } = {}) {
+export async function makeAutoClawPlugin(region, { client } = {}) {
+  // the provider id is also the account-key prefix and every cache key's prefix
+  const ID = region.id
+
   // a refresh token is spent once: renewals serialize, and a renewal's result
   // is remembered by the token it spent so a stale snapshot follows it
   let lock = Promise.resolve()
@@ -1697,7 +2397,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
   const given = new Map()
   const renewOf = async (a) => {
     if (a?.refresh && given.has(a.refresh)) return given.get(a.refresh)
-    const got = await renewTokens(a)
+    const got = await renewTokens(a, region)
     if (a?.refresh) {
       if (given.size > 32) given.delete(given.keys().next().value)
       given.set(a.refresh, got)
@@ -1722,110 +2422,207 @@ export async function AutoClawAuthPlugin({ client } = {}) {
   // resolve names the static table doesn't know, e.g. `auto-fast`)
   let remoteEntries = []
 
-  const importable = await agent2apiAccounts(ID)
+  const importable = region.oauthWebLogin ? null : await agent2apiAccounts(ID)
   const methods = []
-  if (importable && importable.length) {
+  // the 国内版's three entries, verbatim: the agent2api import (only when it
+  // has accounts), the SMS code, and pasted tokens. The 国际版 has none of
+  // them; its own entries follow below.
+  if (!region.oauthWebLogin) {
+    if (importable && importable.length) {
+      methods.push({
+        type: "oauth",
+        label:
+          importable.length === 1
+            ? `从 agent2api 导入 ${importable[0].name || "账号"}（Import from agent2api）`
+            : "从 agent2api 导入账号（Import from agent2api）",
+        ...(importable.length > 1
+          ? {
+              prompts: [
+                {
+                  type: "select",
+                  key: "which",
+                  message: "导入哪个账号？",
+                  options: importable.map((a) => ({ label: `${a.name ?? a.userId ?? a.id}（${a.userId ?? a.id}）`, value: a.id })),
+                },
+              ],
+            }
+          : {}),
+        authorize: (inputs) => ({
+          url: "",
+          instructions: "读取本机 agent2api 的 AutoClaw 登录态（只读，不写回）。",
+          method: "auto",
+          callback: async () => {
+            const acct = importable.length === 1 ? importable[0] : importable.find((a) => a.id === inputs?.which)
+            if (!acct) return { type: "failed", error: "没有匹配的 agent2api 账号" }
+            return {
+              type: "success",
+              // `refresh` must be present for magpie to persist the sign-in
+              refresh: String(acct.refreshToken ?? "").trim(),
+              access: stripBearer(acct.accessToken),
+              expires: toNum(acct.expiresAt) ?? jwtEnd(acct.accessToken),
+              deviceId: String(acct.deviceId ?? "").trim(),
+              accountId: acct.name || acct.userId || acct.id,
+              userId: acct.userId,
+              name: acct.name,
+              source: "agent2api",
+            }
+          },
+        }),
+      })
+    }
+
     methods.push({
       type: "oauth",
-      label:
-        importable.length === 1
-          ? `从 agent2api 导入 ${importable[0].name || "账号"}（Import from agent2api）`
-          : "从 agent2api 导入账号（Import from agent2api）",
-      ...(importable.length > 1
-        ? {
-            prompts: [
-              {
-                type: "select",
-                key: "which",
-                message: "导入哪个账号？",
-                options: importable.map((a) => ({ label: `${a.name ?? a.userId ?? a.id}（${a.userId ?? a.id}）`, value: a.id })),
-              },
-            ],
-          }
-        : {}),
-      authorize: (inputs) => ({
-        url: "",
-        instructions: "读取本机 agent2api 的 AutoClaw 登录态（只读，不写回）。",
-        method: "auto",
-        callback: async () => {
-          const acct = importable.length === 1 ? importable[0] : importable.find((a) => a.id === inputs?.which)
-          if (!acct) return { type: "failed", error: "没有匹配的 agent2api 账号" }
-          return {
-            type: "success",
-            // `refresh` must be present for magpie to persist the sign-in
-            refresh: String(acct.refreshToken ?? "").trim(),
-            access: stripBearer(acct.accessToken),
-            expires: toNum(acct.expiresAt) ?? jwtEnd(acct.accessToken),
-            deviceId: String(acct.deviceId ?? "").trim(),
-            accountId: acct.name || acct.userId || acct.id,
-            userId: acct.userId,
-            name: acct.name,
-            source: "agent2api",
-          }
-        },
-      }),
+      label: "手机验证码登录（SMS sign-in）",
+      prompts: [{ type: "text", key: "phone", message: "手机号（中国大陆 11 位）", validate: (v) => (normalizePhone(v) ? undefined : "请填写 11 位中国大陆手机号") }],
+      authorize: async (inputs) => {
+        const phone = normalizePhone(inputs?.phone)
+        if (!phone) return { type: "failed", error: "请填写 11 位中国大陆手机号" }
+        let deviceId
+        try {
+          deviceId = await sendCode(phone, region)
+        } catch (e) {
+          return { type: "failed", error: String(e?.message ?? e) }
+        }
+        return {
+          url: "",
+          instructions: `验证码已发送到 ${maskPhone(phone)}，请输入收到的 6 位验证码。`,
+          method: "code",
+          callback: async (code) => {
+            if (normalizeCode(code) == null) return { type: "failed", error: "请输入 6 位数字验证码" }
+            try {
+              const got = await loginWithCode(phone, code, deviceId, region)
+              return {
+                type: "success",
+                refresh: got.refresh,
+                access: got.access,
+                expires: jwtEnd(got.access) || Date.now() + 86400e3,
+                deviceId,
+                accountId: maskPhone(phone),
+                source: "sms",
+              }
+            } catch (e) {
+              return { type: "failed", error: String(e?.message ?? e) }
+            }
+          },
+        }
+      },
+    })
+
+    methods.push({
+      type: "oauth",
+      label: "手动粘贴 token（Paste tokens）",
+      prompts: [
+        { type: "text", key: "access", message: "accessToken（eyJ… 的 JWT）", validate: (v) => (v && v.trim() ? undefined : "必填") },
+        { type: "text", key: "refresh", message: "refreshToken（可留空；留空则无法自动续期）" },
+        { type: "text", key: "deviceId", message: "deviceId（可留空，通常从导入得到）" },
+      ],
+      authorize: async (inputs) => {
+        const access = stripBearer(inputs?.access)
+        if (!access) return { type: "failed", error: "accessToken 必填" }
+        return {
+          type: "success",
+          refresh: String(inputs?.refresh ?? "").trim(),
+          access,
+          expires: jwtEnd(access),
+          deviceId: String(inputs?.deviceId ?? "").trim(),
+          source: "manual",
+        }
+      },
     })
   }
 
-  methods.push({
-    type: "oauth",
-    label: "手机验证码登录（SMS sign-in）",
-    prompts: [{ type: "text", key: "phone", message: "手机号（中国大陆 11 位）", validate: (v) => (normalizePhone(v) ? undefined : "请填写 11 位中国大陆手机号") }],
-    authorize: async (inputs) => {
-      const phone = normalizePhone(inputs?.phone)
-      if (!phone) return { type: "failed", error: "请填写 11 位中国大陆手机号" }
-      let deviceId
-      try {
-        deviceId = await sendCode(phone)
-      } catch (e) {
-        return { type: "failed", error: String(e?.message ?? e) }
-      }
-      return {
-        url: "",
-        instructions: `验证码已发送到 ${maskPhone(phone)}，请输入收到的 6 位验证码。`,
-        method: "code",
-        callback: async (code) => {
-          if (normalizeCode(code) == null) return { type: "failed", error: "请输入 6 位数字验证码" }
-          try {
-            const got = await loginWithCode(phone, code, deviceId)
+  // the 国际版's first entry: the z.ai / Google web OAuth. The session (the
+  // loopback listener among it) is started here, before the guide URL is
+  // handed back, so the URL is already accepting the browser.
+  if (region.oauthWebLogin) {
+    methods.push({
+      type: "oauth",
+      label: "网页登录（z.ai / Google）",
+      prompts: [
+        {
+          type: "select",
+          key: "vendor",
+          message: "登录方式",
+          options: [
+            { label: "z.ai 账号", value: "zai" },
+            { label: "Google 账号", value: "google" },
+          ],
+        },
+      ],
+      authorize: async (inputs) => {
+        const vendor = OAUTH_VENDORS.includes(inputs?.vendor) ? inputs.vendor : "zai"
+        const deviceId = newDeviceId()
+        const session = startOauthSession({
+          region,
+          vendor,
+          deviceId,
+          // `{port}` is filled once the listener is bound
+          redirectUri: `http://localhost:{port}/auth/callback-${vendor}`,
+          sessionTtlMs: oauthSettings.sessionTtlMs,
+          ports: oauthSettings.ports,
+        })
+        try {
+          await session.start()
+        } catch (e) {
+          return { type: "failed", error: String(e?.message ?? e) }
+        }
+        // a test seam: the session object (its abort releases the listener)
+        oauthSettings.onSession?.(session)
+        return {
+          url: oauthGuideUrl(session.port),
+          method: "auto",
+          instructions: "在浏览器中完成安全验证并登录；本窗口等待回调，最多 10 分钟。",
+          callback: async () => {
+            const result = await session.wait()
+            if (!result.ok) return { type: "failed", error: result.error }
+            const name = await oauthDisplayName({ ...result, vendor }, deviceId, region)
             return {
               type: "success",
-              refresh: got.refresh,
-              access: got.access,
-              expires: jwtEnd(got.access) || Date.now() + 86400e3,
+              access: result.access,
+              refresh: result.refresh,
+              expires: jwtEnd(result.access) || Date.now() + OAUTH_DEFAULT_TTL,
+              userId: result.userId,
+              name,
+              accountId: name,
               deviceId,
-              accountId: maskPhone(phone),
-              source: "sms",
+              vendor,
+              source: "oauth",
             }
-          } catch (e) {
-            return { type: "failed", error: String(e?.message ?? e) }
-          }
-        },
-      }
-    },
-  })
+          },
+        }
+      },
+    })
+  }
 
-  methods.push({
-    type: "oauth",
-    label: "手动粘贴 token（Paste tokens）",
-    prompts: [
-      { type: "text", key: "access", message: "accessToken（eyJ… 的 JWT）", validate: (v) => (v && v.trim() ? undefined : "必填") },
-      { type: "text", key: "refresh", message: "refreshToken（可留空；留空则无法自动续期）" },
-      { type: "text", key: "deviceId", message: "deviceId（可留空，通常从导入得到）" },
-    ],
-    authorize: async (inputs) => {
-      const access = stripBearer(inputs?.access)
-      if (!access) return { type: "failed", error: "accessToken 必填" }
-      return {
-        type: "success",
-        refresh: String(inputs?.refresh ?? "").trim(),
-        access,
-        expires: jwtEnd(access),
-        deviceId: String(inputs?.deviceId ?? "").trim(),
-        source: "manual",
-      }
-    },
-  })
+  // the 国际版 keeps two entries only: the web OAuth above and pasted tokens
+  if (region.oauthWebLogin) {
+    methods.push({
+      type: "oauth",
+      label: "手动粘贴 token（国际版）（Paste tokens）",
+      prompts: [
+        { type: "text", key: "access", message: "accessToken（eyJ… 的 JWT）", validate: (v) => (v && v.trim() ? undefined : "必填") },
+        {
+          type: "text",
+          key: "refresh",
+          message: "refreshToken（建议填写）：只填 accessToken 时不会自动续期，token 过期后需要重新粘贴；建议使用网页登录",
+        },
+        { type: "text", key: "deviceId", message: "deviceId（可留空）" },
+      ],
+      authorize: async (inputs) => {
+        const access = stripBearer(inputs?.access)
+        if (!access) return { type: "failed", error: "accessToken 必填" }
+        return {
+          type: "success",
+          refresh: String(inputs?.refresh ?? "").trim(),
+          access,
+          expires: jwtEnd(access),
+          deviceId: String(inputs?.deviceId ?? "").trim(),
+          source: "manual",
+        }
+      },
+    })
+  }
 
   return {
     auth: {
@@ -1839,7 +2636,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         const a = await getAuth()
         if (a?.type !== "oauth") return {}
         return {
-          baseURL: upstreamBase(),
+          baseURL: upstreamBase(region),
           apiKey: "autoclaw",
           async fetch(input, init = {}) {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
@@ -1851,7 +2648,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
             } catch {
               return errorResponse(400, "a request that isn't JSON")
             }
-            const route = resolveRoute(chat.model, remoteEntries)
+            const route = resolveRoute(chat.model, remoteEntries, region)
             chat.model = route.bodyModel
             normalizeMaxTokens(chat)
             normalizeSystemPrompt(chat)
@@ -1866,9 +2663,9 @@ export async function AutoClawAuthPlugin({ client } = {}) {
                 : errorResponse(502, message)
             }
             const ask = (token) =>
-              fetch(`${upstreamBase()}/chat/completions`, {
+              fetch(`${upstreamBase(region)}/chat/completions`, {
                 method: "POST",
-                headers: proxyHeaders(token, route.routeId),
+                headers: proxyHeaders(token, route.routeId, region),
                 body: JSON.stringify(chat),
                 signal: init.signal ?? AbortSignal.timeout(LLM_TIMEOUT),
               })
@@ -1929,16 +2726,16 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           // parallel with the wallet / task-list / ledger reads below (it only
           // feeds the 每日签到 row). Cached 10 minutes per account, an
           // unreadable card is null and leaves the row as it was.
-          const cardPromise = cardCached(accountKey(ID, a), () => readCheckinCard(token))
+          const cardPromise = cardCached(accountKey(ID, a), () => readCheckinCard(token, region))
           // the campaign ledger likewise starts now and is awaited by its row
           // (failures resolve null: no row, no cache entry)
-          const ledgerPromise = campaignCached(accountKey(ID, a), () => fetchCampaignLedger(token))
+          const ledgerPromise = campaignCached(accountKey(ID, a), () => fetchCampaignLedger(token, region))
 
           // the wallets: v2 first, the v1 instances as fallback (as before)
           let walletsPayload = null
           let isV2 = false
           try {
-            const v2 = await userapiRequest("GET", WALLETS_PATH, { token })
+            const v2 = await userapiRequest("GET", WALLETS_PATH, { token }, region)
             if (codeOf(v2) === 0 && Array.isArray(v2?.data?.wallets)) {
               walletsPayload = v2
               isV2 = true
@@ -1947,7 +2744,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
             if (e?.signIn === "expired") throw e
           }
           if (!walletsPayload) {
-            const legacy = await userapiRequest("GET", LEGACY_WALLETS_PATH, { token })
+            const legacy = await userapiRequest("GET", LEGACY_WALLETS_PATH, { token }, region)
             if (codeOf(legacy) !== 0) throw new Error(`积分查询返回异常 code=${codeOf(legacy) ?? "null"}`)
             walletsPayload = legacy
           }
@@ -1965,7 +2762,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           // the daily check-in's state (a task-list read; unreadable = no row)
           let signin = null
           try {
-            const tasks = await callTaskList(token)
+            const tasks = await callTaskList(token, region)
             const task = Array.isArray(tasks) ? tasks.find((t) => t?.task_id === DAILY_SIGNIN_TASK_ID) : null
             if (task) signin = { status: String(task.status ?? ""), reward: toNum(task.reward_points) ?? 0 }
           } catch {}
@@ -2048,13 +2845,25 @@ export async function AutoClawAuthPlugin({ client } = {}) {
 
           // the web shortcut last: a fixed hint (the link itself is printed by
           // `web.mjs` — the GUI cannot show or copy it). `used` is omitted on
-          // purpose (unreported = no share, not 0%).
-          windows.push({ name: WEB_ENTRY_WINDOW, display: webEntryHintText, aside: true })
+          // purpose (unreported = no share, not 0%). The 国际版 has no web app
+          // in this version (Q15), so it never advertises the window.
+          if (region.supportsWebEntry !== false)
+            windows.push({ name: WEB_ENTRY_WINDOW, display: webEntryHintText, aside: true })
 
           const parts = named.map((w) => `${w.displayName} ${fmtPoints(w.balance)}`)
+          // the 国际版 answers `user_name: "None"` for some accounts; show the
+          // same fallback the sign-in used instead of the upstream default.
+          // Without a userId (国内版 pasted tokens) the old value passes through.
+          const rawUser = a.name || a.accountId
+          const user =
+            rawUser && rawUser !== "None"
+              ? rawUser
+              : a.userId
+                ? `${a.vendor ?? "autoclaw"}-${String(a.userId).slice(0, 8)}`
+                : rawUser
           return {
-            plan: NAME,
-            user: a.name || a.accountId,
+            plan: region.name,
+            user,
             balance: `${fmtPoints(total)} 积分${parts.length ? `（${parts.join(" · ")}）` : ""}`,
             windows,
             signIn: "kept",
@@ -2091,13 +2900,13 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         // event is skipped. Otherwise it is triggered on the configured base
         // then the domestic account domain, and the ledger is read back so the
         // message reports what actually landed. Never blocks the check-in.
-        let ledger = await readCampaignForCheckin(a.access)
+        let ledger = await readCampaignForCheckin(a.access, region)
         let reward = todayActivityReward(ledger)
         let uiReached = false
         if (!reward) {
           const deviceId = accountDeviceId(a, a.access, a.refresh)
-          for (const base of userInfoBases()) {
-            const ui = await callUserInfo(a.access, deviceId, base)
+          for (const base of userInfoBases(region)) {
+            const ui = await callUserInfo(a.access, deviceId, base, region)
             if (ui?.ok && ui.code === 0) {
               uiReached = true
               break
@@ -2107,7 +2916,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           // (usage re-reads it) and read it back to confirm the payout
           if (uiReached) {
             campaignCache.delete(accountKey(ID, a))
-            ledger = await readCampaignForCheckin(a.access)
+            ledger = await readCampaignForCheckin(a.access, region)
             reward = todayActivityReward(ledger)
           }
         }
@@ -2141,7 +2950,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         const takeCreditBefore = async () => {
           if (creditBefore.taken) return
           creditBefore.taken = true
-          const snap = await readCreditSnapshot(a.access)
+          const snap = await readCreditSnapshot(a.access, region)
           creditBefore.balance = snap.balance
           creditBefore.income = snap.income
         }
@@ -2151,7 +2960,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         const finish = async (result) => {
           let out = result
           if (out.outcome === "claimed" && creditBefore.taken)
-            out = applyCreditCheck(out, await observeCreditArrival(a.access, creditBefore))
+            out = applyCreditCheck(out, await observeCreditArrival(a.access, creditBefore, region))
           return note(out)
         }
 
@@ -2164,7 +2973,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         let card = null
         let cardResult = { kind: "skipped" }
         try {
-          card = await readCheckinCard(a.access)
+          card = await readCheckinCard(a.access, region)
         } catch (e) {
           if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
           card = null // unreadable: don't guess, don't claim
@@ -2189,6 +2998,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
                     return claimCheckinCard(
                       a.access,
                       checkinClientRequestId(accountKey(ID, a), card.bizDate || beijingDayOf()),
+                      region,
                     )
                   })()
           // a claim changed today's card: the usage row's cached read is stale
@@ -2226,7 +3036,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
           await takeCreditBefore()
           let payload
           try {
-            payload = await userapiRequest("POST", TASK_COMPLETE_PATH, { token: a.access, body: { task_id: taskId } })
+            payload = await userapiRequest("POST", TASK_COMPLETE_PATH, { token: a.access, body: { task_id: taskId } }, region)
           } catch (e) {
             if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
             return { kind: "failed", reason: String(e?.message ?? e) }
@@ -2248,7 +3058,7 @@ export async function AutoClawAuthPlugin({ client } = {}) {
         // both, as before (the endpoint is idempotent). 401/403 throw.
         let tasks = null
         try {
-          tasks = await callTaskList(a.access)
+          tasks = await callTaskList(a.access, region)
         } catch (e) {
           if (e?.signIn === "kept" || e?.banned || e?.quota || e?.signIn === "expired") throw e
           tasks = null
@@ -2326,11 +3136,11 @@ export async function AutoClawAuthPlugin({ client } = {}) {
       config.provider ??= {}
       const was = config.provider[ID] ?? {}
       config.provider[ID] = {
-        name: NAME,
+        name: region.name,
         npm: "@ai-sdk/openai-compatible",
-        api: upstreamBase(),
+        api: upstreamBase(region),
         ...was,
-        models: { ...FALLBACK_MODELS, ...(was.models ?? {}) },
+        models: { ...fallbackModels(region), ...(was.models ?? {}) },
       }
     },
     provider: {
@@ -2338,8 +3148,8 @@ export async function AutoClawAuthPlugin({ client } = {}) {
       async models(p, { auth } = {}) {
         if (auth?.type !== "oauth" || !auth.access) return p.models
         try {
-          const res = await fetch(`${configBase()}autoclaw-model-config`, {
-            headers: userapiHeaders(auth.access),
+          const res = await fetch(`${configBase(region)}autoclaw-model-config`, {
+            headers: userapiHeaders(auth.access, region),
             signal: AbortSignal.timeout(15_000),
           })
           if (!res.ok) return p.models
@@ -2367,18 +3177,28 @@ export async function AutoClawAuthPlugin({ client } = {}) {
 // the vendor's day runs on Beijing time
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
+// the two providers this package ships: the factory bound to a region. The
+// 国内版 keeps every hook it had; the 国际版 shares them and differs only where
+// its deployment does (bare-array task list, no subscription route, no web
+// entry, the glm-5.4 catalog).
+export const AutoClawAuthPlugin = (input) => makeAutoClawPlugin(CN_REGION, input)
+export const AutoClawIntlAuthPlugin = (input) => makeAutoClawPlugin(INTL_REGION, input)
 
 // for tests
 export const _internal = {
-  ID,
-  NAME,
+  ID: CN_REGION.id,
+  NAME: CN_REGION.name,
   REFRESH_LEAD,
-  AUTH_APP_ID,
-  AUTH_APP_KEY,
-  CLIENT_VERSION,
+  AUTH_APP_ID: CN_REGION.authAppId,
+  AUTH_APP_KEY: CN_REGION.authAppKey,
+  CLIENT_VERSION: CN_REGION.clientVersion,
   DEFAULT_ROUTE,
   STATIC_MODELS,
+  INTL_STATIC_MODELS,
   FALLBACK_MODELS,
+  staticModels,
+  modelsFallback,
+  fallbackModels,
   IDENTITY_LINE,
   IDENTITY_PREFIX,
   FOREIGN_IDENTITIES,
@@ -2469,5 +3289,23 @@ export const _internal = {
   toNum,
   beijingMidnight,
   agent2apiAccounts,
+  OAUTH_CALLBACK_PORTS,
+  OAUTH_SESSION_TTL_MS,
+  OAUTH_CAPTCHA_CONFIG_PATH,
+  OAUTH_VENDORS,
+  describeOauthError,
+  oauthCaptchaConfig,
+  oauthAuthorizeUrl,
+  oauthLogin,
+  oauthDisplayName,
+  oauthUrlState,
+  oauthGuideHtml,
+  oauthSettings,
+  startOauthSession,
+  CN_REGION,
+  INTL_REGION,
+  makeAutoClawPlugin,
+  AutoClawAuthPlugin,
+  AutoClawIntlAuthPlugin,
   newDeviceId,
 }

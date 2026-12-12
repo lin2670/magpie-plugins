@@ -1,15 +1,16 @@
 {
   "name": "magpie-autoclaw-cn-auth",
-  "version": "0.7.0",
-  "description": "magpie provider plugin: AutoClaw 国内版 (智谱 autoglm, autoglm-acceleration-api.zhipuai.cn) — chat, models, point wallets, the daily sign-in task, the desktop client's 2.6 check-in card with cross-day guard and post-claim read-back, credit-arrival confirmation, login activity reward read-before-trigger with payout confirmation and campaign ledger, and the web shortcut, ported from aimod-cc/agent2api",
+  "version": "0.8.0",
+  "description": "magpie provider plugin: AutoClaw 国内版 (智谱 autoglm, autoglm-acceleration-api.zhipuai.cn) and 国际版 (autoglm-api.autoglm.ai) — chat, models, point wallets, the daily sign-in task, the desktop client's 2.6 check-in card with cross-day guard and post-claim read-back, credit-arrival confirmation, login activity reward read-before-trigger with payout confirmation and campaign ledger, the web shortcut (国内版), and the z.ai / Google web sign-in (国际版), ported from aimod-cc/agent2api",
   "type": "module",
-  "main": "./index.mjs",
+  "main": "./plugins.mjs",
   "exports": "./index.mjs",
   "bin": {
     "magpie-autoclaw-cn-auth": "./web.mjs"
   },
   "files": [
     "index.mjs",
+    "plugins.mjs",
     "web.mjs",
     "README.md"
   ],

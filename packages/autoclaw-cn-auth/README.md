@@ -1,17 +1,33 @@
 # magpie-autoclaw-cn-auth
 
-AutoClaw **国内版**（智谱 autoglm，`autoglm-acceleration-api.zhipuai.cn`）的 magpie provider 插件：手机验证码登录、模型清单、聊天转发（含历史思考字段、外来身份句、空 406 三处防御）、积分钱包、每日任务签到、桌面端签到卡（每日 +300，与任务 200 叠加成 500/日，领取后做一次性到账核对）、登录类活动奖励（先查后触发 + 到账确认）、活动积分流水，以及网页版免密登录链接（`web` CLI 输出）。
+AutoClaw 的两套 provider，同一个包：**国内版**（`autoclaw`，智谱 autoglm，`autoglm-acceleration-api.zhipuai.cn`）与**国际版**（`autoclaw-intl`，`autoglm-api.autoglm.ai`）。功能包括手机验证码 / 网页授权登录、模型清单、聊天转发（含历史思考字段、外来身份句、空 406 三处防御）、积分钱包、每日任务签到、桌面端签到卡（与任务奖励叠加，领取后做一次性到账核对）、登录类活动奖励（先查后触发 + 到账确认）、活动积分流水，以及国内版的网页版免密登录链接（`web` CLI 输出）。
 
 请求形态移植自 [aimod-cc/agent2api](https://github.com/aimod-cc/agent2api)（MIT）的 `providers/autoclaw`，按 magpie 插件 API 重写。
 
-> 只做**国内版**（provider id `autoclaw`，与 agent2api 现名一致）。国际版是另一套站点、另一套登录方式（Zai / Google OAuth），本包不涉及。
+> 国内版 provider id `autoclaw`（与 agent2api 现名一致）；国际版 provider id `autoclaw-intl`，登录方式为 Z.AI / Google 网页授权，详见「国际版」一节。
 
 ## 安装（本地自用）
 
 ```
 magpie plugin add ./packages/autoclaw-cn-auth
-magpie plugin login autoclaw     # 选「从 agent2api 导入」/「手机验证码登录」/「手动粘贴 token」
+magpie plugin login autoclaw       # 国内版：选「从 agent2api 导入」/「手机验证码登录」/「手动粘贴 token」
+magpie plugin login autoclaw-intl  # 国际版：选「网页登录（z.ai / Google）」/「手动粘贴 token」
 ```
+
+## 国际版（provider id `autoclaw-intl`）
+
+与国内版共用同一套工厂和全部钩子，只有探测到的部署差异（2026-12-12 真机确认）：
+
+- **登录**：`网页登录（z.ai / Google）`。插件在 `127.0.0.1` 上按 `18432` → `19654` → `19723` → `53699` 顺序取第一个可用端口起本地引导页，页面内完成阿里云滑块后跳转官方授权页（GitHub 是 Z.AI 授权页里的快捷登录项，仍回到 `callback-zai`）；回调的 `state` 与授权页地址里的值逐字比对通过后才换取 token。10 分钟无操作、端口全被占（通常是 AutoClaw 客户端在跑）都会给出中文提示。`手动粘贴 token` 作为兜底：只填 access token 时没有 refresh token，**无法自动续期**。
+- **显示名**：登录返回的 `user_name` 是服务端默认值 `"None"`（或为空）时，插件读 `POST /userapi/v1/user-profile`，依次取真实 `user_name`、邮箱 `@` 前缀（如 `729329722`），都取不到则回退 `{vendor}-{userId 前 8 位}`（如 `zai-133e8b74`）；profile 请求失败不阻断登录，`usage` 的账号名用同一套回退。
+- **续期**：与国内版同协议（`/userapi/v1/refresh`，`400002` 降级 `agent-refresh`），只是打到 `autoglm-api.autoglm.ai`。
+- **模型**：`GET {configBase}autoclaw-model-config`（同端点）。国际版目录 6 个模型（`zai_auto`、`zai_auto-fast`、`zai_glm-5.4`、`zaicoding_glm-5.3`、`zai_glm-5.3-flash`、`zai_glm-5.3-flashx-legal`），静态兜底因此比国内版多一个 `glm-5.4`（1M 上下文 / 131072 输出）。
+- **签到卡 / 每日任务**：签到卡 `checkin/card` + `checkin/claim` 与国内版**同构**（跨日守卫、幂等键、领取后回读、一次性到账核对全部复用）；每日任务列表同样存在，但国际版返回**顶层裸数组**（国内版是 `{code, data:[…]}` 信封），插件两种形态都认。`daily_signin` 在国际版是 **400/日**，与签到卡的 300 叠加；`daily_inspiration_center` 仍是被跳过的僵尸任务。
+- **积分**：`GET /agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw`、活动流水 `ledgers_std` 与国内版**同路径同形态**，钱包 `display_name` 也是中文（奖励积分 / 每日积分等），口径与窗口结构完全一致。
+- **无订阅**：国际版不接订阅接口（国内版的 `subscribe-info` 路径在其 host 上 404），所以不发起订阅读取，`usage` 的 `plan` 直接显示「AutoClaw 国际版」。
+- **无网页入口**：第一版不做国际版网页版，`usage` 不显示「网页版快捷登录」窗口，`web.mjs` 只服务国内版账号。
+- **请求指纹**：签名 appId/appKey、`X-Version: 1.18.5`、`X-Channel: official` 经真机确认；账号域与聊天代理统一带 `User-Agent: AutoClaw/2.5.3 (win-x64)`，因为上游 WAF 会用 405 + HTML 错误页拦掉 Bun 默认 UA（账号域与聊天代理均实测：裸 Bun UA → 405，客户端 UA → 200）。fake 上游同样拒绝 Bun UA，防止回归。
+- **账号隔离**：缓存键与用量记账键都以 `autoclaw-intl` 为前缀，与国内版账号互不混淆。
 
 ## 能力
 
@@ -85,7 +101,10 @@ magpie plugin login autoclaw     # 选「从 agent2api 导入」/「手机验证
 | `AUTOCLAW_WEB_BASE_URL` | `https://autoglm.zhipuai.cn`（网页版免密链接的站点，`web` CLI 的 `--base` 优先级更高） |
 | `AUTOCLAW_AUTH_FILE` | 不设时按上文「凭据定位与写回锁」的顺序推导（显式指向 `plugin-auth.json`，测试专用） |
 | `AUTOCLAW_USERINFO_ALT_BASE_URL` | `https://autoglm-api.zhipuai.cn`（user-info 首个 base 失败后的备用账号域） |
-| `AUTOCLAW_USAGE_STATE_FILE` | `$XDG_CONFIG_HOME/magpie/autoclaw-usage.json` → `$HOME/.config/magpie/autoclaw-usage.json`（Windows 用 `USERPROFILE` 兜底；存「本轮消耗」的本地基线） |
+| `AUTOCLAW_INTL_USERAPI_BASE_URL` | `https://autoglm-api.autoglm.ai`（国际版账号/积分/签到/模型目录） |
+| `AUTOCLAW_INTL_UPSTREAM_BASE_URL` | `https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw`（国际版聊天代理，含尾部 `/autoclaw`） |
+| `AUTOCLAW_INTL_USERINFO_ALT_BASE_URL` | `https://autoglm-api.autoglm.ai`（国际版 user-info 的备用账号域） |
+| `AUTOCLAW_USAGE_STATE_FILE` | `$XDG_CONFIG_HOME/magpie/autoclaw-usage.json` → `$HOME/.config/magpie/autoclaw-usage.json`（Windows 用 `USERPROFILE` 兜底；存「本轮消耗」的本地基线；两个 provider 的键前缀不同） |
 | `AGENT2API_DB` | `~/.agent2api/agent2api.db`（导入源，只读） |
 
 `AUTOCLAW_USAGE_STATE_FILE` 存的是本地记账基线 `{ accts: { "<key>": { peak, balance, day, daySpent, dayGained, at } } }`：写入走临时文件 + rename、权限 `0600`、30 天未动自动清理，日界按北京时间。换机器/多实例会丢基线（首轮不出「本轮消耗」行），可接受。
@@ -162,6 +181,8 @@ cd packages/autoclaw-cn-auth && bun test
 `forward.test.mjs` 覆盖转发链路的三处防御：历史思考字段三键删除且 `tool_calls` 结构/id 不变、`FOREIGN_IDENTITIES` 每条改写规则逐条断言、裸词 `cursor` 不被改写、改写只作用于 system 角色、空 406 归类为内容策略拒收。
 
 `web.test.mjs` 覆盖 `web` CLI：凭据文件与锁文件全部在 `mkdtemp` 目录内（通过 `AUTOCLAW_AUTH_FILE` 指向），续期只打 fake 的 `127.0.0.1`，`opener` 与「现在时间」均为注入，测试不启动任何浏览器；用例包括不续期只打印、临期续期 + 带锁写回保留他键、等待他人锁、清理 10 秒残留锁、写回失败仍输出、无 refresh 的剩余分钟提示、未登录退出码 2、`--account` 第二账号、`--print`/`--no-open` 不开浏览器等。
+
+`intl.test.mjs` 覆盖国际版：fake 起第二个 server（独立 state 与端口，`AUTOCLAW_INTL_*` 指向它），用例包括裸数组任务列表解析与国内版信封不变的对照、无「网页版快捷登录」窗口、`plan` 为「AutoClaw 国际版」、中文钱包标签、签到卡 + 400/日任务全流程（含到账核对）、已领 / 无卡 / 未跨日分支、国际版目录 6 模型与 `glm-5.4` 聊天路由、国际版 host 上的续期，以及订阅接口调用次数为 0。
 
 ## 许可
 
