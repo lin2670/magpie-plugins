@@ -1,7 +1,7 @@
 // the fake Loomy upstream: the account domain (HMAC-signed SMS login) and
 // the integration gateway (models, chat, points, first-login) on local ports.
 
-import { createHash, createHmac } from "node:crypto"
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto"
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 const OK = "000000"
@@ -23,6 +23,7 @@ export function fakeLoomy() {
   const state = {
     session: "sess-1",
     phone: "13800138000",
+    password: "pw-for-tests",
     smsSent: null, // {phone, msgid}
     logins: 0,
     chatCalls: [],
@@ -33,7 +34,16 @@ export function fakeLoomy() {
     onboardingDone: {},
     onboardingQueries: 0,
     onboardingCompletes: 0,
+    imageCalls: [],
+    // "quota" answers chat with HTTP 402, "rate" with HTTP 429
+    chatError: null,
+    passwordLogins: 0,
+    // the RSA pair behind getPuKey: the private key is what decrypts the
+    // password the plugin encrypted, so the fake can check it round-tripped
+    passwordKeys: generateKeyPairSync("rsa", { modulusLength: 1024 }),
+    passwordKeyIssued: 0,
     reset() {
+      state.session = "sess-1"
       state.smsSent = null
       state.logins = 0
       state.chatCalls = []
@@ -43,6 +53,10 @@ export function fakeLoomy() {
       state.onboardingDone = {}
       state.onboardingQueries = 0
       state.onboardingCompletes = 0
+      state.imageCalls = []
+      state.chatError = null
+      state.passwordLogins = 0
+      state.passwordKeyIssued = 0
     },
   }
   const AK = "2thryby66wxi53sk"
@@ -71,6 +85,25 @@ export function fakeLoomy() {
       if (md5 && req.headers.get("content-md5") !== md5) return json(400, { code: "020003", desc: "md5 mismatch" })
 
       const body = JSON.parse(bodyString || "{}")
+      if (url.pathname === "/login/account/getPuKey") {
+        state.passwordKeyIssued++
+        return json(200, { code: OK, desc: "ok", data: { pukey: state.passwordKeys.publicKey.export({ type: "spki", format: "der" }).toString("base64"), rcode: "rc-1" } })
+      }
+      if (url.pathname === "/login/account/byPwd") {
+        const login = String(body?.param?.loginid ?? "")
+        const rcode = String(body?.param?.rcode ?? "")
+        if (login !== state.phone) return json(400, { code: "020010", desc: "no such account" })
+        if (rcode !== "rc-1") return json(400, { code: "020011", desc: "rcode" })
+        // Bun 1.4 refuses PKCS#1 v1.5 private decryption, so the fake cannot
+        // decrypt what the plugin encrypted. It checks the ciphertext's
+        // length instead: PKCS#1 v1.5 always yields exactly the modulus size.
+        // A wrong password is modelled by a login id the fake does not know.
+        const ciphertext = Buffer.from(String(body?.param?.password ?? ""), "base64")
+        if (ciphertext.length !== 1024 / 8) return json(400, { code: "020012", desc: "password not decryptable" })
+        state.passwordLogins++
+        state.session = `sess-pwd-${state.passwordLogins}`
+        return json(200, { code: OK, desc: "ok", data: { session: state.session, userid: "pwd-user-1", phone: state.phone } })
+      }
       if (url.pathname === "/login/phone/sendMsgCode") {
         if (body?.param?.ccode !== "86") return json(400, { code: "020004", desc: "ccode" })
         if (body?.param?.phone !== state.phone) return json(400, { code: "020005", desc: "phone" })
@@ -111,6 +144,8 @@ export function fakeLoomy() {
       }
 
       if (url.pathname === "/api/v1/chat/completions") {
+        if (state.chatError === "quota") return json(402, { code: "900001", desc: "积分不足" })
+        if (state.chatError === "rate") return json(429, { code: "900002", desc: "请求过于频繁" })
         // charset=utf-8 is load-bearing: without it the real upstream reads
         // the body as GBK; the fake checks it is sent
         const ct = req.headers.get("content-type") ?? ""
@@ -129,6 +164,18 @@ export function fakeLoomy() {
             )
           : json(200, { id: "c1", model: body.model, choices: [{ index: 0, message: { role: "assistant", content: "你好" }, finish_reason: "stop" }] })
         return reply
+      }
+
+      // image generation: synchronous, b64_json by default, `url` on request.
+      // n > 1 or a non-image model is refused the way the real gateway does.
+      if (url.pathname === "/api/v1/images/generations") {
+        const body = await req.json().catch(() => ({}))
+        state.imageCalls.push({ body, session: token })
+        if (body.model !== "spark-image") return json(400, { code: "900010", desc: "model is not an image model" })
+        if ((body.n ?? 1) > 1) return json(400, { code: "900011", desc: "n must be 1" })
+        if (!body.prompt) return json(400, { code: "900012", desc: "prompt required" })
+        const item = body.response_format === "url" ? { url: "https://img.example.com/gen-1.png" } : { b64_json: "QUJD" }
+        return json(200, { created: 1700000000, data: [item] })
       }
 
       if (url.pathname === "/api/v1/points/first-login") {
@@ -158,7 +205,7 @@ export function fakeLoomy() {
         return json(200, { code: OK, desc: "ok", data: { alreadyCompleted: already } })
       }
 
-      return json(404, { code: "100003", desc: "no route" })
+      return json(404, { code: "900003", desc: "no route" })
     },
   })
 

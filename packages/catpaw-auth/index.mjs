@@ -7,6 +7,10 @@
 // catpaw-proxy.mjs (2026-10-09); conversation reuse and tool continuation
 // are phase 2 (see the repo's ADR-0003).
 
+import { converse, UpstreamError } from "./conversation.mjs"
+import { createRegistry } from "./registry.mjs"
+import { RequestError } from "./shape.mjs"
+
 const ID = "catpaw"
 const NAME = "妙手 CatPaw"
 
@@ -27,7 +31,13 @@ const passportBase = () => process.env.CATPAW_PASSPORT_BASE || "https://catx.noc
 // read again (the proxy's 5-minute cache)
 const AUTH_TTL = 5 * 60_000
 
-// ── the desktop client's model table (the proxy's MODEL_MAP, deduped) ──────
+// ── models ─────────────────────────────────────────────────────────────────
+//
+// The models the account may use come from its own catalog
+// (`POST /api/agent/maas/model-types`), read once sign-in is available and
+// kept for 15 minutes. The table below is what is listed before that read
+// succeeds, and what a failed read falls back to: the proxy's verified
+// MODEL_MAP (2026-10-09) plus the two entries the reference keeps.
 
 const MODELS = {
   "longcat-2.0": { name: "LongCat-2.0 (限时免费)", type: 77, image: true },
@@ -38,16 +48,61 @@ const MODELS = {
   "deepseek-v4-pro": { name: "DeepSeek-V4-Pro", type: 64, image: false },
   "minimax-m3": { name: "MiniMax-M3", type: 70, image: true },
   "kimi-k3": { name: "Kimi-K3", type: 83, image: true },
-  auto: { name: "Auto (自动选择)", type: 0, image: false },
 }
 const DEFAULT_MODEL_TYPE = 77
-const modelTypeOf = (id) => MODELS[id]?.type ?? DEFAULT_MODEL_TYPE
+const CATALOG_TTL_MS = 15 * 60 * 1000
 
-// no modalities (the conversation prompt is text-only — see the 400s in the
-// fetch below) and no `limit` (the client publishes no per-model context or
-// output window; an invented number would lie to the agent sizing its prompts)
+// each account's own model catalog, with the time it was read. Catalogs
+// differ per account, so they are kept per account and never merged.
+const catalogModels = new Map() // account key -> { at, models: { id -> model } }
+const knownModels = (accountKey = "") => ({ ...MODELS, ...(catalogModels.get(accountKey)?.models ?? {}) })
+const modelTypeOf = (id, accountKey = "") =>
+  knownModels(accountKey)[String(id ?? "").trim()]?.type ?? (/^\d+$/.test(String(id ?? "").trim()) ? Number(id) : DEFAULT_MODEL_TYPE)
+
+// one catalog entry as the gateway lists it → a model the plugin can serve
+function catalogModel(entry) {
+  const id = typeof entry?.modelTypeName === "string" ? entry.modelTypeName.trim() : ""
+  const type = Number(entry?.modelTypeId)
+  if (!id || !Number.isInteger(type)) return null
+  // `auto` is the client's picker, not a model; a user's own entry is not ours to serve
+  if (entry?.extendedInfo?.isAuto || String(entry?.provider ?? "").trim().toUpperCase() === "USER_CUSTOM") return null
+  const name = entry?.extendedInfo?.modelCaptionZhCN || entry?.description || id
+  const definitions = Array.isArray(entry?.parameterDefinitions) ? entry.parameterDefinitions : []
+  const contextDefinition = definitions.find((definition) => definition?.id === "context")
+  const contextValues = (Array.isArray(contextDefinition?.values) ? contextDefinition.values : []).map((value) => Number(value?.value)).filter(Number.isFinite)
+  const config = { name }
+  if (entry.supportImage) config.modalities = { input: ["text", "image"], output: ["text"] }
+  if (entry.supportThinking || definitions.some((definition) => definition?.id === "effort")) config.reasoning = true
+  if (contextValues.length) config.limit = { context: Math.max(...contextValues) }
+  return { id, type, config }
+}
+
+// reads the account's catalog; a failed read keeps whatever was listed before
+async function readCatalog(request) {
+  const answer = await request("/api/agent/maas/model-types", { tenant: "CatDesk", scene: "CATX_APP", env: "EXTERNAL" }, "application/json", 30_000)
+  const payload = JSON.parse(answer.text || "{}")
+  if (answer.status < 200 || answer.status >= 300) throw new Error(`妙手模型目录返回 HTTP ${answer.status}`)
+  if (typeof payload?.code === "number" && payload.code !== 0 && payload.code !== 200) throw new Error(`妙手模型目录返回异常 code=${payload.code}`)
+  const entries = Array.isArray(payload?.data) ? payload.data : []
+  const models = {}
+  for (const entry of entries) {
+    const model = catalogModel(entry)
+    // the static table's type wins for a model it already lists
+    if (model) models[model.id] = MODELS[model.id] ? { ...model, type: MODELS[model.id].type } : model
+  }
+  if (Object.keys(models).length === 0) throw new Error("妙手模型目录为空")
+  return models
+}
+
+// one model as magpie lists it. Only what is known is said: image input for
+// the models the client marks as taking images, a context window when the
+// account's catalog states one, and no output limit (none is published — an
+// invented number would mislead the agent sizing its prompts)
 const configModel = (id, m) => ({
   name: m.name,
+  ...(m.image || m.config?.modalities ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+  ...(m.config?.reasoning ? { reasoning: true } : {}),
+  ...(m.config?.limit?.context ? { limit: { context: m.config.limit.context } } : {}),
 })
 
 // ── small helpers ──────────────────────────────────────────────────────────
@@ -69,6 +124,16 @@ const path = await import("node:path")
 function authPath() {
   return process.env.CATPAW_AUTH_PATH || path.join(os.homedir(), ".meituan-catpaw", "auth.json")
 }
+// the client identity the gateway sees. The default is what the official
+// desktop client put on the wire in the 2026-10-09 capture, the set the
+// plugin was verified with. `CATPAW_CLIENT_IDENTITY=reference` switches to
+// the set the agent2api reference sends, for when the vendor tightens its
+// checks; which set the gateway accepts today can only be told live.
+function clientIdentity() {
+  if (process.env.CATPAW_CLIENT_IDENTITY === "reference")
+    return { appkey: "fe_com.sankuai.catpaw.external.front", version: "1.0.1", agent: "axios/1.19.0" }
+  return { appkey: "com.sankuai.mcopilot.cli", version: "1.2.0-beta.6", agent: "axios/1.19.0" }
+}
 
 // readAuth reads the desktop client's auth.json — every time, so a re-login
 // in 妙手 is picked up without restarting magpie. mtime-checked to skip
@@ -87,13 +152,37 @@ function readAuth() {
   const file = JSON.parse(fs.readFileSync(p, "utf8"))
   const token = file?.auth?.accessToken
   if (!token) throw new SignedOut(`妙手登录态文件里没有 accessToken（${p}）：请在妙手桌面端重新登录`)
-  cachedAuth = { token, uid: String(file?.account?.uid ?? "") }
+  // the gateway's account id: uid, or the login name when the file has no uid
+  const uid = String(file?.account?.uid ?? "").trim() || String(file?.account?.loginName ?? "").trim()
+  cachedAuth = { token, uid }
   cachedAt = mtime
   return cachedAuth
 }
 
 class SignedOut extends Error {}
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
+
+// a pasted sign-in file: the desktop client's whole auth.json, or a small
+// JSON holding just the token. Returns what the sign-in needs, or the reason
+// it cannot be used.
+function importedCredential(raw) {
+  let file
+  try {
+    file = JSON.parse(String(raw ?? ""))
+  } catch {
+    return new Error("内容不是有效的 JSON")
+  }
+  if (!file || typeof file !== "object" || Array.isArray(file)) return new Error("内容必须是一个 JSON 对象")
+  // only the passport sign-in is one this plugin can use
+  const loginType = String(file?.auth?.loginType ?? file?.loginType ?? "").trim().toLowerCase()
+  if (loginType && loginType !== "passport") return new Error(`暂不支持妙手登录方式 ${loginType}（仅支持 passport）`)
+  const token = String(file?.token ?? file?.accessToken ?? file?.access_token ?? file?.auth?.accessToken ?? file?.auth?.token ?? file?.auth?.access_token ?? "").trim()
+  if (!token) return new Error("内容里没有 accessToken")
+  if (token.length > 8192 || /[\r\n;]/.test(token)) return new Error("accessToken 的格式不正确")
+  const uid = String(file?.uid ?? file?.userId ?? file?.account?.uid ?? file?.account?.userId ?? "").trim()
+  const name = String(file?.name ?? file?.account?.name ?? file?.account?.loginName ?? file?.loginName ?? "").trim()
+  return { token, uid, name }
+}
 
 // the auth.json account name, for the sign-in's display
 function authAccount() {
@@ -104,6 +193,19 @@ function authAccount() {
   }
 }
 
+// the plan's expiry as an ISO time. The vendor's "2027-01-01 00:00:00" is
+// Beijing time; null when the value is missing or does not parse.
+function planExpiresAt(raw) {
+  const text = String(raw ?? "").trim()
+  if (!text) return null
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(text)
+  if (!match) return null
+  const [, year, month, day, hour = "0", minute = "0", second = "0"] = match
+  const utc = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second))
+  if (Number.isNaN(utc)) return null
+  return new Date(utc - 8 * 3600e3).toISOString()
+}
+
 // ── the gateway ────────────────────────────────────────────────────────────
 
 // gatewayHeaders is what every CatPaw request carries. Every value is what
@@ -112,19 +214,22 @@ function authAccount() {
 // in the capture set): the axios UA, m-debug: true, the m-appkey, the trace
 // ids. The capture's m-host carried the client machine's LAN IP; that is not
 // a value we can truthfully send from somewhere else, so the header is left
-// off entirely rather than invented.
-function gatewayHeaders(token, extra = {}) {
+// off entirely rather than invented. The uid goes along when the account has
+// one: the gateway ties a conversation to the account that started it.
+function gatewayHeaders(token, extra = {}, uid = "") {
   const traceId = crypto.randomUUID().replace(/-/g, "")
+  const identity = clientIdentity()
   return {
     "Content-Type": "application/json",
     Cookie: `X-Passport-Token=${token}`,
-    "User-Agent": "axios/1.19.0",
-    "m-appkey": "com.sankuai.mcopilot.cli",
+    "User-Agent": identity.agent,
+    "m-appkey": identity.appkey,
     "m-debug": "true",
     "m-traceid": traceId,
     "x-request-id": crypto.randomUUID(),
     "x-trace-id": traceId,
-    "x-agent-version": "1.2.0-beta.6",
+    "x-agent-version": identity.version,
+    ...(uid ? { "user-uid": uid } : {}),
     ...extra,
   }
 }
@@ -140,158 +245,140 @@ async function gatewayPost(pathname, body, token, extraHeaders, signal) {
   return { status: res.status, text }
 }
 
-// buildPrompt flattens the messages into the one text the conversation
-// protocol carries (the proxy's buildPrompt)
-function buildPrompt(messages) {
-  const parts = []
-  for (const msg of messages) {
-    const role = msg.role || "user"
-    const content =
-      typeof msg.content === "string"
-        ? msg.content
-        : Array.isArray(msg.content)
-          ? msg.content.map((c) => c.text || "").join("")
-          : ""
-    if (role === "system") parts.push(`[System Instructions]\n${content}`)
-    else if (role === "user") parts.push(`[User]\n${content}`)
-    else if (role === "assistant") parts.push(`[Assistant]\n${content}`)
+// ── the gateway, as the conversation forwarder sees it ──────────────────────
+//
+// converse() in conversation.mjs decides the request sequence and reads the
+// stream; it reaches the gateway only through the three calls below, each of
+// which already carries the account's headers.
+
+function gatewayClient(token, uid, accountKey = "") {
+  const uidText = String(uid ?? "").trim()
+  const post = (pathname, body, accept, timeout, signal) =>
+    fetch(ORIGIN + pathname, {
+      method: "POST",
+      headers: gatewayHeaders(token, { Accept: accept }, uidText),
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
+    })
+  return {
+    // one call that answers with JSON
+    async request(pathname, body, accept, timeout) {
+      const res = await post(pathname, body, accept, timeout)
+      const text = await res.text()
+      // a refused token is the one failure every call reports the same way
+      if (res.status === 401) throw expired("妙手登录态已失效，请在妙手桌面端重新登录")
+      return { status: res.status, text }
+    },
+    // one call that answers with the turn's event stream
+    async stream(pathname, body, signal) {
+      const res = await post(pathname, body, "text/event-stream", 15 * 60e3, signal)
+      if (res.status === 401) {
+        await res.body?.cancel()
+        throw expired("妙手登录态已失效，请在妙手桌面端重新登录")
+      }
+      if (res.status !== 200) {
+        const detail = (await res.text().catch(() => "")).slice(0, 500)
+        throw new UpstreamError(res.status >= 400 && res.status < 500 ? res.status : 502, `妙手 turn 失败：HTTP ${res.status} ${detail}`.trim())
+      }
+      return res
+    },
+    // the numeric model id the gateway knows a model by
+    modelTypeOf: (id) => modelTypeOf(id, accountKey),
   }
-  if (messages.length === 1 && messages[0].role === "user") {
-    const m = messages[0]
-    return typeof m.content === "string"
-      ? m.content
-      : Array.isArray(m.content)
-        ? m.content.map((c) => c.text || "").join("")
-        : ""
-  }
-  return parts.join("\n\n")
 }
 
-// runConversation: round → event(running) → turn(SSE), yielding OpenAI-shaped
-// deltas from the cumulative frames (the proxy's catpawComplete, as a stream)
-async function* runConversation(token, chat, signal) {
-  const modelType = modelTypeOf(chat.model)
-  const convId = crypto.randomUUID()
-  const msgId = crypto.randomUUID()
-  const turnId = crypto.randomUUID()
-  const prompt = buildPrompt(chat.messages ?? [])
+// ── answering a chat request ───────────────────────────────────────────────
 
-  // ① round: create the conversation
-  const r1 = await gatewayPost(
-    "/api/agent/conversation/round",
-    {
-      conversationId: convId,
-      message: { type: "user", messageId: msgId, content: [{ type: "text", text: prompt }], finished: true },
-      modelType,
-      source: "CatX",
-      mode: "CATX_APP",
-      // the client's own round/turn bodies carry this exact value (captured
-      // 2026-10-09, both requests) — the client's default, not ours
-      permissionMode: "unsafeBypassPermissions",
-      toolVersion: "2.0.2",
-      repositories: [],
-    },
-    token,
-    { "m-spanid": "0.2", "m-spanname": "conversation.round" },
-    signal,
-  )
-  const r1j = JSON.parse(r1.text || "{}")
-  if (r1.status !== 200 || r1j.code !== 0)
-    throw new Error(`妙手 round 失败：HTTP ${r1.status} code=${r1j.code ?? "?"} msg=${r1j.msg ?? r1j.message ?? ""}`)
+// one conversation registry per account: an account's conversations are
+// never continued with another account's token
+const registries = new Map()
+function registryFor(accountId) {
+  const key = String(accountId ?? "")
+  if (!registries.has(key)) registries.set(key, createRegistry())
+  return registries.get(key)
+}
 
-  // ② event: mark the conversation as running
-  const r2 = await gatewayPost(
-    "/api/agent/conversation/event",
-    { conversationId: convId, eventType: "conversation", data: { status: "running" } },
-    token,
-    { "m-spanid": "0.3", "m-spanname": "conversation.event" },
-    signal,
-  )
-  if (r2.status !== 200) throw new Error(`妙手 event 失败：HTTP ${r2.status}`)
+// the HTTP status a failure reaches the client with
+function errorStatusOf(error) {
+  if (error?.signIn === "expired") return 401
+  if (error instanceof RequestError) return error.status
+  if (error instanceof UpstreamError) return error.status
+  return 502
+}
 
-  // ③ turn: the SSE answer. Every frame's content is the whole text so far,
-  // so each is diffed against the last; the reply is yielded as deltas.
-  const turnBody = JSON.stringify({
-    conversationId: convId,
-    turnRequestId: turnId,
-    message: { type: "user", messageId: msgId, content: [{ type: "text", text: prompt }], finished: true },
-    modelType,
-    source: "CatX",
-    mode: "CATX_APP",
-    // the client's own round/turn bodies carry this exact value (captured
-    // 2026-10-09, both requests) — the client's default, not ours
-    permissionMode: "unsafeBypassPermissions",
-    toolConfigs: [],
-    toolVersion: "2.0.2",
+// the account the conversation belongs to, as the registry files it
+const accountKey = (credential) => credential.accountId || ""
+
+// a streaming answer: each piece the gateway sends is forwarded as it
+// arrives, then the closing frame, the usage frame when it was asked for,
+// and the end marker
+async function streamAnswer(client, chat, registry, credential, sessionHeader, signal, model) {
+  const encoder = new TextEncoder()
+  const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`
+  const created = Math.floor(Date.now() / 1000)
+  const frame = (choices, usage) =>
+    encoder.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices, ...(usage ? { usage } : {}) })}\n\n`)
+  // `include_usage` is asked for with a boolean true only
+  const includeUsage = chat.stream_options?.include_usage === true
+  const aborted = new Promise((_, reject) => {
+    signal?.addEventListener("abort", () => reject(Object.assign(new Error("已取消"), { aborted: true })), { once: true })
   })
-  const res = await fetch(ORIGIN + "/api/agent/conversation/turn", {
-    method: "POST",
-    headers: gatewayHeaders(token, {
-      Accept: "text/event-stream",
-      enableheartbeat: "true",
-      "m-spanid": "0.4.1",
-      "m-spanname": "conversation.turn",
-    }),
-    body: turnBody,
-    // a total timeout over the whole response, as the reference's
-    // SSE_TIMEOUT_MS = 15min: long tool-loop answers stream the whole time,
-    // a shorter cap would cut them off mid-answer
-    signal: signal ?? AbortSignal.timeout(15 * 60e3),
-  })
-  if (res.status !== 200) throw new Error(`妙手 turn 失败：HTTP ${res.status} ${(await res.text().catch(() => "")).slice(0, 500)}`)
-  if (!res.body) throw new Error("妙手 turn 返回了空流")
-
-  const decoder = new TextDecoder()
-  const reader = res.body.getReader()
-  let buffered = ""
-  let prevText = ""
-  let prevReasoning = ""
-  let finalText = ""
-  let finalReasoning = ""
-  let frameCount = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffered += decoder.decode(value, { stream: true })
-    const lines = buffered.split("\n")
-    buffered = lines.pop() ?? ""
-    for (const line of lines) {
-      if (!line.startsWith("data:")) continue
-      const data = line.slice(5).trim()
-      if (data === "[DONE]") {
-        yield { done: true, text: finalText, reasoning: finalReasoning }
-        return
-      }
-      let frame
+  const stream = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(frame([{ index: 0, delta: { role: "assistant" }, finish_reason: null }]))
       try {
-        frame = JSON.parse(data)
-      } catch {
-        continue
+        const running = converse(client, chat, registry, accountKey(credential), credential.uid, sessionHeader, signal, async (delta) => {
+          if (delta.text) controller.enqueue(frame([{ index: 0, delta: { content: delta.text }, finish_reason: null }]))
+          if (delta.reasoning) controller.enqueue(frame([{ index: 0, delta: { reasoning_content: delta.reasoning }, finish_reason: null }]))
+          if (delta.toolCalls) controller.enqueue(frame([{ index: 0, delta: { tool_calls: delta.toolCalls }, finish_reason: null }]))
+        })
+        const { answer } = await Promise.race([running, aborted])
+        controller.enqueue(frame([{ index: 0, delta: {}, finish_reason: answer.calls.length > 0 ? "tool_calls" : "stop" }]))
+        if (includeUsage && answer.usage) controller.enqueue(frame([], answer.usage))
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+      } catch (error) {
+        // once the stream has started a failure can only be written into it
+        const status = errorStatusOf(error)
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({
+              id,
+              object: "chat.completion.chunk",
+              created,
+              model,
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              error: { message: String(error?.message ?? error), type: status < 500 ? "invalid_request_error" : "upstream_error" },
+            })}\n\n`,
+          ),
+        )
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"))
       }
-      frameCount++
-      if (frame.error) throw new Error(`妙手 SSE 错误：code=${frame.error.code} msg=${frame.error.message || ""}`)
-      const msg = frame.message
-      if (!msg || !Array.isArray(msg.content)) continue
-      for (const c of msg.content) {
-        if (c.type !== "text") continue
-        const curText = c.text || ""
-        if (curText.length > prevText.length) {
-          yield { delta: curText.slice(prevText.length) }
-          prevText = curText
-        }
-        finalText = curText
-        const curReasoning = c.reasoningContent || ""
-        if (curReasoning.length > prevReasoning.length) {
-          yield { reasoningDelta: curReasoning.slice(prevReasoning.length) }
-          prevReasoning = curReasoning
-        }
-        finalReasoning = curReasoning
-      }
-    }
+      controller.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
+}
+
+// a whole answer, assembled once the stream is complete
+async function fullAnswer(client, chat, registry, credential, sessionHeader, signal, model) {
+  const { answer } = await converse(client, chat, registry, accountKey(credential), credential.uid, sessionHeader, signal)
+  const message = {
+    role: "assistant",
+    content: answer.text === "" ? null : answer.text,
+    ...(answer.reasoning ? { reasoning_content: answer.reasoning } : {}),
+    ...(answer.calls.length > 0 ? { tool_calls: answer.calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })) } : {}),
   }
-  // the stream ended without [DONE]
-  if (finalText === "" && frameCount === 0) throw new Error("妙手 SSE 流结束但没有任何帧")
-  yield { done: true, text: finalText, reasoning: finalReasoning }
+  return new Response(
+    JSON.stringify({
+      id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, message, finish_reason: answer.calls.length > 0 ? "tool_calls" : "stop" }],
+      usage: answer.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  )
 }
 
 // ── the plugin ─────────────────────────────────────────────────────────────
@@ -312,112 +399,50 @@ export async function CatPawAuthPlugin({ client } = {}) {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
             if (!/\/chat\/completions$/.test(new URL(url).pathname))
               return errorResponse(404, "only chat completions are served")
-            const raw = await bodyText(input, init)
             let chat
             try {
-              chat = JSON.parse(raw)
+              chat = JSON.parse(await bodyText(input, init))
             } catch {
               return errorResponse(400, "a request that isn't JSON")
             }
             if (!Array.isArray(chat.messages) || chat.messages.length === 0)
               return errorResponse(400, "messages is required")
-            if (!(chat.model in MODELS) && String(chat.model).trim() !== "")
-              return errorResponse(400, `unknown model "${chat.model}" (known: ${Object.keys(MODELS).join(", ")})`)
-            // the flattened one-text prompt the conversation protocol carries
-            // has no room for tool schemas, tool results or image parts: a
-            // request carrying any of them would get an answer that never
-            // calls a tool and never sees the image, with nothing saying why
-            // — refuse it instead (tool continuation is a later phase)
-            if (Array.isArray(chat.tools) && chat.tools.length > 0)
-              return errorResponse(400, "this provider cannot run tools: the conversation protocol takes one flattened text prompt, so tool definitions would be silently dropped (refused rather than answered wrongly)")
-            if (chat.messages.some((m) => m.role === "tool" || (Array.isArray(m.content) && m.content.some((c) => c?.type === "tool_call" || c?.type === "tool_use" || c?.type === "tool_result"))))
-              return errorResponse(400, "this provider cannot continue a tool call: the conversation protocol takes one flattened text prompt, so tool results would be silently dropped (refused rather than answered wrongly)")
-            if (chat.messages.some((m) => Array.isArray(m.content) && m.content.some((c) => c?.type === "image" || c?.type === "image_url" || c?.type === "input_image" || (typeof c?.text === "string" && c.text.startsWith("data:image/")))))
-              return errorResponse(400, "this provider cannot take images through the text-only conversation prompt (refused rather than silently dropped)")
 
             // the token: only the desktop method's credentials live in the
             // client's auth.json — a web sign-in or paste carries its own
             // token in the account, and a request in account A's name must
             // never be spent on whatever account the desktop app holds
-            let token
-            let accountName
             const a = await getAuth()
+            let credential
             if (a?.type === "oauth" && a.access && a.source !== "desktop") {
-              token = a.access
-              accountName = a.name || a.accountId || (a.source === "web" ? "妙手网页登录" : "手动粘贴")
+              credential = { token: a.access, uid: String(a.uid ?? ""), accountId: a.accountId || "妙手账号" }
             } else {
               try {
                 const file = readAuth()
-                token = file.token
-                accountName = authAccount()
+                credential = { token: file.token, uid: file.uid, accountId: authAccount() }
               } catch (e) {
                 return errorResponse(e instanceof SignedOut ? 401 : 502, String(e?.message ?? e))
               }
             }
-            if (!token) return errorResponse(401, "妙手登录态缺失：请登录妙手桌面端或手动粘贴 token")
+            if (!credential.token) return errorResponse(401, "妙手登录态缺失：请登录妙手桌面端或手动粘贴 token")
 
-            // the answer as an OpenAI Response, streaming or not
-            const model = chat.model || "longcat-2.0"
-            const id = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`
-            const created = Math.floor(Date.now() / 1000)
+            // the model as the gateway names it; an unknown one is refused
+            // rather than quietly answered by another
+            const model = String(chat.model ?? "").trim() || "longcat-2.0"
+            const accountKey = String(credential.accountId ?? "")
+            if (!(model in knownModels(accountKey)) && !/^\d+$/.test(model))
+              return errorResponse(400, `unknown model "${model}" (known: ${Object.keys(knownModels(accountKey)).join(", ")})`)
 
-            if (chat.stream) {
-              const encoder = new TextEncoder()
-              const chunk = (delta, finish, reasoningDelta) => {
-                const choices = [{ index: 0, delta: {}, finish_reason: finish ?? null }]
-                if (delta) choices[0].delta.content = delta
-                if (reasoningDelta) choices[0].delta.reasoning_content = reasoningDelta
-                return encoder.encode(
-                  `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices })}\n\n`,
-                )
-              }
-              const stream = new ReadableStream({
-                async start(controller) {
-                  controller.enqueue(chunk(null, null)) // the role frame
-                  try {
-                    for await (const ev of runConversation(token, chat, init.signal)) {
-                      if (ev.delta) controller.enqueue(chunk(ev.delta, null))
-                      if (ev.reasoningDelta) controller.enqueue(chunk(null, null, ev.reasoningDelta))
-                      if (ev.done) {
-                        controller.enqueue(chunk(null, "stop"))
-                        controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-                      }
-                    }
-                  } catch (e) {
-                    controller.enqueue(
-                      encoder.encode(`data: ${JSON.stringify({ error: { message: String(e?.message ?? e) } })}\n\n`),
-                    )
-                    controller.enqueue(encoder.encode("data: [DONE]\n\n"))
-                  }
-                  controller.close()
-                },
-              })
-              return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })
-            }
-
-            let text = ""
-            let reasoning = ""
+            const client = gatewayClient(credential.token, credential.uid, accountKey)
+            const registry = registryFor(accountKey)
+            // magpie forwards the client's session header when it has one
+            const sessionHeader = init.headers?.["x-session-id"] ?? init.headers?.["X-Session-Id"] ?? (input instanceof Request ? input.headers.get("x-session-id") : null)
             try {
-              for await (const ev of runConversation(token, chat, init.signal)) {
-                if (ev.done) {
-                  text = ev.text
-                  reasoning = ev.reasoning
-                }
-              }
-            } catch (e) {
-              return errorResponse(e?.message?.includes("401") ? 401 : 502, String(e?.message ?? e))
+              if (chat.stream) return await streamAnswer(client, chat, registry, credential, sessionHeader, init.signal, model)
+              return await fullAnswer(client, chat, registry, credential, sessionHeader, init.signal, model)
+            } catch (error) {
+              return errorResponse(errorStatusOf(error), String(error?.message ?? error))
             }
-            return new Response(
-              JSON.stringify({
-                id,
-                object: "chat.completion",
-                created,
-                model,
-                choices: [{ index: 0, message: { role: "assistant", content: text, ...(reasoning ? { reasoning_content: reasoning } : {}) }, finish_reason: "stop" }],
-                usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            )
           },
         }
       },
@@ -470,14 +495,27 @@ export async function CatPawAuthPlugin({ client } = {}) {
         if (!data || typeof data !== "object") return { error: "妙手余额响应缺少 data", signIn: "kept" }
         const credit = data.availableCredits ?? data.credit ?? data.balance ?? data.available
         const plan = data.userPlan ?? {}
+        // the plan's expiry, as an ISO time. The vendor writes it as
+        // "2027-01-01 00:00:00" in Beijing time; a value that does not parse
+        // is left out rather than guessed.
+        const expiresAt = planExpiresAt(plan.expireTime ?? plan.expireAt)
         // no `signIn` on a clean read: magpie reads that as "the sign-in is
         // fine" and takes the expired mark back off the account. Saying
         // "kept" here instead would leave a lapse — this read's or an
         // earlier transient 401's — on the card until a manual re-login.
         return {
           plan: plan.planName || (plan.pro ? "妙手 CatPaw Pro" : NAME),
-          user: authAccount(),
-          windows: [{ name: "可用积分", used: 0, display: `${credit ?? "?"} credit`, aside: true }],
+          user: a?.name || a?.accountId || authAccount(),
+          windows: [
+            {
+              name: "可用积分",
+              used: 0,
+              display: `${credit ?? "?"} credit`,
+              aside: true,
+              ...(expiresAt ? { expiresAt } : {}),
+              ...(plan.autoRenew === true || plan.autoRenew === false ? { renews: plan.autoRenew } : {}),
+            },
+          ],
         }
       },
       // CatPaw has no check-in (confirmed: no such activity in its client)
@@ -589,6 +627,34 @@ export async function CatPawAuthPlugin({ client } = {}) {
             return { type: "success", refresh: "", access: token, expires: 0, accountId: "手动粘贴", source: "manual" }
           },
         },
+        {
+          type: "oauth",
+          label: "导入登录文件（Paste auth.json）",
+          prompts: [
+            {
+              type: "text",
+              key: "credential",
+              message: "妙手 auth.json 的内容，或只含 token 的 JSON",
+              validate: (value) => {
+                const problem = importedCredential(value)
+                return problem instanceof Error ? problem.message : undefined
+              },
+            },
+          ],
+          authorize: async (inputs) => {
+            const imported = importedCredential(inputs?.credential)
+            if (imported instanceof Error) return { type: "failed", error: imported.message }
+            return {
+              type: "success",
+              refresh: "",
+              access: imported.token,
+              expires: 0,
+              accountId: imported.name || imported.uid || "导入的登录态",
+              ...(imported.uid ? { uid: imported.uid } : {}),
+              source: "manual",
+            }
+          },
+        },
       ],
     },
     async config(config) {
@@ -599,11 +665,61 @@ export async function CatPawAuthPlugin({ client } = {}) {
         npm: "@ai-sdk/openai-compatible",
         api: ORIGIN,
         ...was,
-        models: { ...Object.fromEntries(Object.entries(MODELS).map(([id, m]) => [id, configModel(id, m)])), ...(was.models ?? {}) },
+        models: { ...Object.fromEntries(Object.entries(knownModels()).map(([id, m]) => [id, configModel(id, m)])), ...(was.models ?? {}) },
       }
+    },
+    provider: {
+      id: ID,
+      // the account's own model catalog. Read once sign-in is available and
+      // kept for 15 minutes; a failed read leaves whatever was listed before.
+      async models(p, { auth } = {}) {
+        const listed = p.models ?? {}
+        let credential
+        if (auth?.type === "oauth" && auth.access && auth.source !== "desktop") credential = { token: auth.access, uid: String(auth.uid ?? ""), key: auth.accountId || "妙手账号" }
+        else {
+          try {
+            const file = readAuth()
+            credential = { token: file.token, uid: file.uid, key: authAccount() }
+          } catch {
+            return listed
+          }
+        }
+        if (!credential.token) return listed
+        const cached = catalogModels.get(credential.key)
+        // a catalog read within the last 15 minutes is still good
+        const fresh = cached && Date.now() - cached.at < CATALOG_TTL_MS ? cached.models : null
+        const toListed = (catalog) => ({ ...listed, ...Object.fromEntries(Object.entries(catalog).map(([id, model]) => [id, configModel(id, model)])) })
+        if (fresh) return toListed(fresh)
+        try {
+          const client = gatewayClient(credential.token, credential.uid)
+          // one read; the raw records are cached for modelTypeOf and the
+          // listed shape is what magpie receives
+          const catalog = await readCatalog(client.request.bind(client))
+          catalogModels.set(credential.key, { at: Date.now(), models: catalog })
+          return toListed(catalog)
+        } catch {
+          return listed
+        }
+      },
     },
   }
 }
 
 // for tests
-export const _internal = { ID, NAME, MODELS, modelTypeOf, buildPrompt, gatewayHeaders, readAuth, authPath, configModel }
+export const _internal = {
+  ID,
+  NAME,
+  MODELS,
+  modelTypeOf,
+  knownModels,
+  catalogModel,
+  gatewayHeaders,
+  readAuth,
+  authPath,
+  clientIdentity,
+  // for tests: forget every account's catalog and conversations
+  _reset: () => {
+    catalogModels.clear()
+    registries.clear()
+  },
+}

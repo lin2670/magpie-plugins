@@ -107,6 +107,74 @@ describe("sign-in methods", () => {
     expect(u.windows?.length).toBe(2)
     expect(u.signIn).toBeUndefined()
   })
+
+  test("SMS: the msgid is found in every shape the vendor has used", async () => {
+    const method = plugin.auth.methods.find((m) => m.label.includes("SMS"))
+    const shapes = [
+      (payload) => ({ ...payload, data: { ...payload.data, msgId: payload.data.msgid } }),
+      (payload) => ({ ...payload, data: { data: { msgid: payload.data.msgid } } }),
+      (payload) => ({ ...payload, data: { data: { msgId: payload.data.msgid } } }),
+    ]
+    for (const reshape of shapes) {
+      fake.state.reset()
+      const realFetch = globalThis.fetch
+      globalThis.fetch = async (input, init) => {
+        const res = await realFetch(input, init)
+        if (!String(typeof input === "string" ? input : input?.url ?? input).includes("/login/phone/sendMsgCode")) return res
+        const reshaped = reshape(await res.json())
+        return new Response(JSON.stringify(reshaped), { status: 200, headers: { "content-type": "application/json" } })
+      }
+      try {
+        const flow = await method.authorize({ phone: "13800138000" })
+        expect(flow.type).not.toBe("failed")
+        expect(await flow.callback("123456")).toMatchObject({ type: "success", access: "sess-1" })
+      } finally {
+        globalThis.fetch = realFetch
+      }
+    }
+  })
+
+  test("password: the public key is fetched, the password encrypted, the session kept and the password dropped", async () => {
+    const method = plugin.auth.methods.find((m) => m.label.includes("Password"))
+    expect(method).toBeTruthy()
+    const result = await method.authorize({ loginId: fake.state.phone, password: fake.state.password })
+    expect(result.type).toBe("success")
+    expect(result.access).toBe("sess-pwd-1")
+    expect(result.userId).toBe("pwd-user-1")
+    expect(result.source).toBe("password")
+    // the stored account must never carry the password
+    expect(JSON.stringify(result)).not.toContain(fake.state.password)
+    expect(fake.state.passwordLogins).toBe(1)
+    expect(fake.state.passwordKeyIssued).toBe(1)
+  })
+
+  test("password: a refused login surfaces the vendor's own words", async () => {
+    const method = plugin.auth.methods.find((m) => m.label.includes("Password"))
+    // the fake cannot tell passwords apart (Bun 1.4 has no PKCS#1 v1.5
+    // decryption), so the refusal is modelled by an account it does not know
+    const result = await method.authorize({ loginId: "nobody", password: "whatever" })
+    expect(result.type).toBe("failed")
+    expect(result.error).toContain("no such account")
+    expect(fake.state.passwordLogins).toBe(0)
+  })
+
+  test("password: an unparseable public key fails without sending the password", async () => {
+    const method = plugin.auth.methods.find((m) => m.label.includes("Password"))
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (input, init) => {
+      const res = await realFetch(input, init)
+      if (!String(typeof input === "string" ? input : input?.url ?? input).includes("/login/account/getPuKey")) return res
+      return new Response(JSON.stringify({ code: "000000", data: { pukey: "not-base64-der", rcode: "rc-1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    try {
+      const result = await method.authorize({ loginId: fake.state.phone, password: "whatever" })
+      expect(result.type).toBe("failed")
+      expect(result.error).toContain("公钥")
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    expect(fake.state.passwordLogins).toBe(0)
+  })
 })
 
 describe("chat", () => {
@@ -181,6 +249,71 @@ describe("chat", () => {
     const loader = await plugin.auth.loader(getAuth)
     const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/embeddings`, { method: "POST", body: "{}" })
     expect(res.status).toBe(404)
+  })
+
+  test("a quota failure passes through as 402, a rate limit as 429", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    fake.state.chatError = "quota"
+    const quota = await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "spark-x", stream: false, messages: [] }),
+    })
+    expect(quota.status).toBe(402)
+    expect((await quota.json()).error.message).toContain("积分不足")
+    fake.state.chatError = "rate"
+    const rate = await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "spark-x", stream: false, messages: [] }),
+    })
+    expect(rate.status).toBe(429)
+    expect((await rate.json()).error.message).toContain("请求过于频繁")
+  })
+
+  test("a body-level failure on HTTP 200 is reported with the status it means", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    const answers = [
+      [{ code: "020002", desc: "未登录" }, 401],
+      [{ code: "100003", desc: "账号已被停用" }, 403],
+      [{ code: "999999", desc: "积分不足" }, 402],
+      [{ code: "999999", desc: "Request blocked by security policy" }, null],
+      [{ code: "999999", desc: "服务繁忙" }, 502],
+    ]
+    for (const [payload, expected] of answers) {
+      const realFetch = globalThis.fetch
+      globalThis.fetch = (input, init) => {
+        if (String(typeof input === "string" ? input : input?.url ?? input).endsWith("/chat/completions"))
+          return Promise.resolve(new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } }))
+        return realFetch(input, init)
+      }
+      try {
+        const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+          method: "POST",
+          body: JSON.stringify({ model: "spark-x", stream: false, messages: [] }),
+        })
+        // content moderation keeps the upstream's own status (200 here is
+        // not a refusal status, so it lands as a 400-class failure)
+        expect(res.status).toBe(expected ?? 400)
+      } finally {
+        globalThis.fetch = realFetch
+      }
+    }
+  })
+
+  test("images: a generation call is forwarded with the double auth headers", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/images/generations`, {
+      referrer: `${fake.gatewayUrl}/api/v1`,
+      method: "POST",
+      body: JSON.stringify({ model: "spark-image", prompt: "a cat", response_format: "url" }),
+    })
+    expect(res.status).toBe(200)
+    const answer = await res.json()
+    expect(answer.data[0].url).toBe("https://img.example.com/gen-1.png")
+    expect(fake.state.imageCalls).toHaveLength(1)
+    expect(fake.state.imageCalls[0].body.prompt).toBe("a cat")
+    // the call cost points: it must carry the account's session, and the
+    // fake gateway refuses a request without it
+    expect(fake.state.imageCalls[0].session).toBe("sess-1")
   })
 })
 

@@ -7,7 +7,7 @@
 // ported from aimod-cc/agent2api (MIT), providers/loomy, rewritten for
 // magpie's plugin API.
 
-import { createHash, createHmac, randomUUID } from "node:crypto"
+import { createHash, createHmac, publicEncrypt, constants as cryptoConstants, randomUUID } from "node:crypto"
 
 // agent2apiAccounts reads the accounts agent2api (aimod-cc) keeps on this
 // machine, to import a sign-in from it: nothing is written there. Returns
@@ -56,7 +56,16 @@ const modelBase = () => `${integrationBase()}/api/v1`
 
 // business codes (agent2api client.rs): 000000 ok; 020002/100002 sign-in gone
 const OK = "000000"
-const AUTH_CODES = new Set(["020002", "100002"])
+// `20002` is the same sign-in-gone signal as `020002` without its leading zero
+const AUTH_CODES = new Set(["020002", "100002", "20002"])
+// an account the vendor disabled (as opposed to a sign-in that lapsed)
+const DISABLED_CODE = "100003"
+const DISABLED_WORDS = "账号已被停用"
+// out-of-points: HTTP 402, or one of the vendor's own phrases on any status
+const BALANCE_WORDS = ["积分余额不足", "积分不足", "余额不足，请获取积分", "请获取积分后再试"]
+// content moderation: the vendor's English phrases (they arrive on HTTP 200
+// as well as on error statuses)
+const CONTENT_BLOCKED_WORDS = ["blocked by security policy", "unapproved channel", "illegal api invocation"]
 
 const REQUEST_TIMEOUT = 20_000
 
@@ -96,6 +105,12 @@ const toNum = (v) => {
 }
 const codeOf = (payload) => String(payload?.code ?? "").trim()
 const messageOf = (payload) => String(payload?.desc ?? payload?.message ?? "").trim()
+// the SMS code id: the vendor has returned it as `msgid` or `msgId`, under
+// `data` or `data.data` — take the first non-empty candidate
+const msgidOf = (payload) =>
+  [payload?.data?.msgid, payload?.data?.msgId, payload?.data?.data?.msgid, payload?.data?.data?.msgId]
+    .map((value) => String(value ?? "").trim())
+    .find((value) => value) ?? ""
 
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
@@ -182,6 +197,79 @@ async function tokenRequest(method, path, session, body) {
   if (!res.ok) throw new Error(`Loomy 接口返回 HTTP ${res.status}`)
   if (!payload) throw new Error("Loomy 接口返回了无法解析的内容")
   return payload
+}
+
+// what a refused request means: "auth" (sign-in gone), "disabled" (account
+// closed by the vendor), "balance", "rate", "content", or null when the
+// refusal is none of these. The classification uses the signals the vendor
+// is known to send: HTTP 402, the disabled-account code or phrase, the
+// balance phrases, and the content-policy phrases.
+function classifyFailure(status, payload) {
+  const message = messageOf(payload)
+  if (status === 401 || AUTH_CODES.has(codeOf(payload))) return "auth"
+  if (codeOf(payload) === DISABLED_CODE || message.includes(DISABLED_WORDS)) return "disabled"
+  if (status === 402 || BALANCE_WORDS.some((words) => message.includes(words))) return "balance"
+  if (status === 429) return "rate"
+  if (CONTENT_BLOCKED_WORDS.some((words) => message.toLowerCase().includes(words))) return "content"
+  return null
+}
+
+// image generation/editing: the same gateway and the same double auth
+// headers as chat; the request and the answer are OpenAI-shaped and pass
+// through unchanged
+async function imagesRequest(body, session, init) {
+  const res = await fetch(`${modelBase()}/images/generations`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json;charset=utf-8",
+      token: session,
+      Authorization: `Bearer ${session}`,
+    },
+    body: JSON.stringify(body),
+    signal: init?.signal,
+  })
+  if (res.status === 401 || res.status === 403) return errorResponse(401, "Loomy 登录态已失效，请重新登录")
+  return res
+}
+
+// ── password sign-in ───────────────────────────────────────────────────────
+
+// the vendor's account domain hands out an RSA public key per login and the
+// password is encrypted with it (PKCS#1 v1.5) before it leaves this process.
+// The password itself is never stored.
+async function passwordLogin(loginId, password) {
+  const keyPayload = await signedPost("/login/account/getPuKey", { base: makeBase() })
+  if (codeOf(keyPayload) !== OK) return { type: "failed", error: `登录失败：${messageOf(keyPayload) || `code=${codeOf(keyPayload)}`}` }
+  const pukey = String(keyPayload?.data?.pukey ?? "").trim()
+  const rcode = String(keyPayload?.data?.rcode ?? "").trim()
+  if (!pukey || !rcode) return { type: "failed", error: "登录失败：上游没有返回登录公钥" }
+  let encrypted
+  try {
+    // the vendor publishes the key as base64 DER (SubjectPublicKeyInfo);
+    // Node wants it wrapped in a PEM header before it will load it
+    const der = Buffer.from(pukey, "base64")
+    const pem = `-----BEGIN PUBLIC KEY-----\n${der.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END PUBLIC KEY-----`
+    encrypted = publicEncrypt({ key: pem, padding: cryptoConstants.RSA_PKCS1_PADDING }, Buffer.from(password, "utf8")).toString("base64")
+  } catch {
+    return { type: "failed", error: "登录失败：上游返回的登录公钥无法使用" }
+  }
+  const answer = await signedPost("/login/account/byPwd", {
+    base: makeBase(),
+    param: { loginid: loginId, password: encrypted, rcode, type: 1, expire: 1209600 },
+  })
+  if (AUTH_CODES.has(codeOf(answer))) return { type: "failed", error: "登录失败：登录态已失效，请重试" }
+  if (codeOf(answer) !== OK) return { type: "failed", error: `登录失败：${messageOf(answer) || `code=${codeOf(answer)}`}` }
+  const session = String(answer?.data?.session ?? "").trim()
+  if (!session) return { type: "failed", error: "登录成功但上游没有返回 session" }
+  return {
+    type: "success",
+    refresh: "",
+    access: session,
+    expires: 0,
+    accountId: loginId,
+    userId: String(answer?.data?.userid ?? ""),
+    source: "password",
+  }
 }
 
 
@@ -354,7 +442,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
       try {
         const sent = await signedPost("/login/phone/sendMsgCode", { base: makeBase(), param: { ccode: "86", phone, expire: 300 } })
         if (codeOf(sent) !== OK) return { type: "failed", error: `验证码发送失败：${messageOf(sent) || `code=${codeOf(sent)}`}` }
-        msgid = sent?.data?.msgid
+        msgid = msgidOf(sent)
         if (!msgid) return { type: "failed", error: "验证码发送成功但上游没有返回 msgid" }
       } catch (e) {
         return { type: "failed", error: String(e?.message ?? e) }
@@ -409,12 +497,31 @@ export async function LoomyAuthPlugin({ client } = {}) {
       return { type: "success", refresh: "", access: session, expires: 0, accountId: "手动粘贴", source: "manual" }
     },
   })
+  methods.push({
+    type: "oauth",
+    label: "账号密码登录（Password sign-in）",
+    prompts: [
+      { type: "text", key: "loginId", message: "登录账号（手机号或用户名）", validate: (v) => (v && String(v).trim() ? undefined : "必填") },
+      { type: "text", key: "password", message: "密码（加密传输，不保存）", validate: (v) => (v ? undefined : "必填") },
+    ],
+    authorize: async (inputs) => {
+      const loginId = String(inputs?.loginId ?? "").trim()
+      const password = String(inputs?.password ?? "")
+      if (!loginId || !password) return { type: "failed", error: "请填写登录账号和密码" }
+      try {
+        return await passwordLogin(loginId, password)
+      } catch (e) {
+        return { type: "failed", error: String(e?.message ?? e) }
+      }
+    },
+  })
 
   return {
     auth: {
       provider: ID,
-      // Loomy has no renewal: a session lives 14 days, and its end is
-      // refreshed only by signing in again (SMS or import)
+      // Loomy has no renewal: the session lifetime is not disclosed by the
+      // vendor (the old 14-day guess was wrong), and its end is refreshed only
+      // by signing in again (SMS or import)
       async loader(getAuth) {
         const a = await getAuth()
         if (a?.type !== "oauth") return {}
@@ -423,8 +530,10 @@ export async function LoomyAuthPlugin({ client } = {}) {
           apiKey: "loomy",
           async fetch(input, init = {}) {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-            if (!/\/chat\/completions$/.test(new URL(url).pathname))
-              return errorResponse(404, "only chat completions are served")
+            const pathname = new URL(url).pathname
+            const isImages = /\/images\/generations$/.test(pathname)
+            if (!/\/chat\/completions$/.test(pathname) && !isImages)
+              return errorResponse(404, "only chat completions and image generation are served")
             let chat
             try {
               chat = JSON.parse(await bodyText(input, init))
@@ -433,6 +542,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
             }
             const session = (await getAuth())?.access ?? a.access
             if (!session) return errorResponse(401, "Loomy 登录态缺失，请重新登录")
+            if (isImages) return imagesRequest(chat, session, init)
 
             // the body as Loomy's own client writes it: reasoning folded to
             // its three levels, and deepseek's images as base64 markers
@@ -461,11 +571,26 @@ export async function LoomyAuthPlugin({ client } = {}) {
             if (res.status === 401 || res.status === 403) return errorResponse(401, "Loomy 登录态已失效，请重新登录")
             if (!res.ok)
               return errorResponse(res.status, `Loomy 上游返回 ${res.status}: ${(await res.text().catch(() => "")).slice(0, 4096) || "无错误说明"}`)
+            // a non-stream answer may carry a body-level failure on HTTP 200:
+            // report it with the status it means instead of a broken 200
+            if (!chat.stream) {
+              const payload = await res.json().catch(() => null)
+              const failure = classifyFailure(res.status, payload)
+              if (failure) {
+                const status = { auth: 401, disabled: 403, balance: 402, rate: 429, content: res.status >= 400 ? res.status : 400 }[failure]
+                return errorResponse(status, `Loomy 上游拒绝（${failure}）：${messageOf(payload) || `code=${codeOf(payload)}`}`)
+              }
+              // a JSON body that is not a chat answer is a business failure
+              // even on HTTP 200
+              if (payload && !payload.choices && !payload.error) return errorResponse(502, `Loomy 上游返回了非对话内容：${messageOf(payload) || `code=${codeOf(payload)}`}`)
+              return new Response(JSON.stringify(payload), { status: res.status, headers: res.headers })
+            }
             // the answer streams through as it came (OpenAI-shaped)
             return res
           },
         }
       },
+
       async usage(getAuth) {
         try {
           const a = await getAuth()

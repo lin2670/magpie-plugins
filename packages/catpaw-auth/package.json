@@ -1,12 +1,15 @@
 {
   "name": "magpie-catpaw-auth",
-  "version": "0.2.3",
-  "description": "magpie provider plugin: 妙手 CatPaw (Meituan, ai.catpaw.meituan.com) — chat via the round/event/turn conversation protocol, ported from the verified catpaw-proxy.mjs",
+  "version": "0.3.0",
+  "description": "magpie provider plugin: 妙手 CatPaw (Meituan, ai.catpaw.meituan.com) — chat with tool calls and images through the round/event/turn conversation protocol, with conversation reuse",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
+    "conversation.mjs",
+    "shape.mjs",
+    "registry.mjs",
     "README.md"
   ],
   "keywords": [
