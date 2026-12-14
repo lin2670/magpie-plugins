@@ -1,13 +1,20 @@
 # Loomy / CatPaw 插件差异、真机验证与发布报告
 
-> 日期：2026-12-12。版本：`magpie-loomy-auth@0.4.0`、`magpie-catpaw-auth@0.3.0`。Git 提交：`88a3024`（本报告另起一次提交）。
+> 日期：2026-12-12；2026-12-14 补 CatPaw 0.3.1。版本：`magpie-loomy-auth@0.4.0`、`magpie-catpaw-auth@0.3.1`。Git 提交：`88a3024`（本报告另起一次提交）。
 
 ## 结论
 
-1. **CatPaw 0.3.0 的核心缺口已补齐并真机通过**：工具调用与结果续接、`x-session-id` 会话复用、流式、图片输入、在线模型目录。
+1. **CatPaw 0.3.0 的核心缺口已补齐并真机通过**：工具调用与结果续接、`x-session-id` 会话复用、流式、图片输入、在线模型目录。**0.3.1 修复注册表丢失后以 `tool` 结尾的 `round` 报错。**
 2. **Loomy 0.4.0 的 5 项增强已实现**：密码登录、图片生成/编辑转发、错误分类、短信 msgid 兼容、403 语义修正。对话与流式已真机通过；图片生成在本账号被上游拒绝（HTTP 406），属账号权益，不是插件错误。
 3. 两个包已发布到 npm，并已把 magpie 的 provider 从本地路径切换为 npm 版本；登录态保留。
 4. 参照许可边界保持不变：以旧 MIT `agent2api` `e8a9d57` 为移植来源；`Agent2Providers` `06f39dd`（AGPL-3.0-only）只当协议字典，不搬代码。
+
+### 2026-12-14 补丁（CatPaw 0.3.1）
+
+- **现象**：`妙手 /api/agent/conversation/round 失败：消息列表的最后一条必须是 user 类型，实际是: tool`。
+- **根因**：会话注册表丢失（插件重启、进程切换等）后，工具结果无法命中续接记录，走了“新会话全量 `round`”分支；历史最后一条是 `tool`，上游拒绝。
+- **修复**：`round` 前若最后一条是 `tool`，补一条明确的 user 继续提示，再发 `round`；该合成提示不进入客户端可见的指纹链，下一次请求仍可复用会话。
+- **证据**：同一 orphan-tool 场景，修复前经 magpie 返回 HTTP 502；安装 0.3.1 后经 magpie 返回 HTTP 200，回答「北京目前天气晴，气温 25℃」。
 
 ## 差异与实施对照
 
@@ -60,7 +67,7 @@
 
 | 包 | npm 版本 | npm latest | magpie 安装 | 登录态 |
 |---|---|---|---|---|
-| `magpie-catpaw-auth` | 0.3.0 | 0.3.0 | `@latest`，npm 缓存 0.3.0，15 个模型 | `Dstny` |
+| `magpie-catpaw-auth` | 0.3.1 | 0.3.1 | `@0.3.1`，npm 缓存 0.3.1，provider 目录 15 个 / 网关勾选 4 个 | `Dstny` |
 | `magpie-loomy-auth` | 0.4.0 | 0.4.0 | `@0.4.0`，npm 缓存 0.4.0，12 个模型 | `185****9906` |
 
 发布前审计：`npm pack --ignore-scripts` 后检查 tarball；Loomy 3 个文件、CatPaw 6 个文件，入口均可 `import`。发布使用 `--registry https://registry.npmjs.org`，因为本机默认 registry 是只读镜像 `registry.npmmirror.com`。
@@ -68,7 +75,7 @@
 ## 已知限制
 
 - CatPaw 图片不压缩：运行环境没有 `createImageBitmap` / `OffscreenCanvas`，大图按原样发送。
-- CatPaw 工具续接后的下一轮可能新建会话，多一次全量提交；这是当前注册表衔接策略的已知代价。
+- CatPaw 普通工具续接仍依赖进程内注册表；注册表丢失时 0.3.1 会补 user 继续提示并重建上下文，下一轮仍可复用（合成提示不进指纹链），但会多一次全量提交。
 - CatPaw 终态上报与停止生成只有离线 fake 测试，未单独构造真实中断场景。
 - Loomy 密码登录与错误分类只有离线测试；图片生成本账号无权益。
 - magpie 网页登录回调不带参数，CatPaw 的 state 校验无法实施。

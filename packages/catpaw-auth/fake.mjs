@@ -129,6 +129,8 @@ export function fakeCatPaw() {
       if (url.pathname === "/api/agent/conversation/round") {
         state.rounds.push(body)
         if (body.source !== "CatX" || body.mode !== "CATX_APP") return json(400, { code: 400, msg: `source/mode wrong: ${body.source}/${body.mode}` })
+        const lastType = body.messages?.at(-1)?.type
+        if (lastType !== "user") return json(400, { code: 400, msg: `消息列表的最后一条必须是 user 类型，实际是: ${lastType}` })
         const existing = state.conversations.get(body.conversationId)
         // a conversation may take a new round once its last turn is over; one
         // whose turn is still running refuses it (the "busy" answer)

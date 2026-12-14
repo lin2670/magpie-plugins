@@ -333,9 +333,11 @@ describe("chat", () => {
     ])
   })
 
-  test("tool results whose call this plugin never made start a new conversation", async () => {
-    // after a restart no conversation is known, so the history goes in full
-    const r = await ask({
+  test("tool results whose call this plugin never made get a user continuation", async () => {
+    // after a restart no conversation is known, so the history goes in full;
+    // a round must still end with a user turn, not the tool result
+    const headers = { "x-session-id": "sess-orphan-tool" }
+    const orphan = {
       model: "longcat-2.0",
       stream: false,
       tools,
@@ -344,9 +346,32 @@ describe("chat", () => {
         { role: "assistant", content: null, tool_calls: [{ id: "call-1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
         { role: "tool", tool_call_id: "call-1", content: "sunny" },
       ],
-    })
-    expect(r.status).toBe(200)
-    expect(fake.state.rounds[0].messages.map((m) => m.type)).toEqual(["user", "assistant", "tool"])
+    }
+    const first = await ask(orphan, { headers })
+    expect(first.status).toBe(200)
+    const firstBody = await first.json()
+    expect(firstBody.choices[0].message.content).toBe("你好，收到")
+    expect(fake.state.rounds[0].messages.map((m) => m.type)).toEqual(["user", "assistant", "tool", "user"])
+    expect(fake.state.rounds[0].messages.at(-1).content[0].text).toContain("工具调用")
+    // the synthetic user turn is the one the gateway answers
+    expect(fake.state.turns[0].message.type).toBe("user")
+    expect(fake.state.turns[0].message.content[0].text).toContain("工具调用")
+
+    // the synthetic turn stays out of the client-visible fingerprint chain:
+    // the next request with the real history still reuses this conversation
+    const conversation = fake.state.rounds[0].conversationId
+    const second = await ask(
+      {
+        model: "longcat-2.0",
+        stream: false,
+        tools,
+        messages: [...orphan.messages, { role: "assistant", content: firstBody.choices[0].message.content }, ...user("继续")],
+      },
+      { headers },
+    )
+    expect(second.status).toBe(200)
+    expect(fake.state.rounds.at(-1).conversationId).toBe(conversation)
+    expect(fake.state.rounds.at(-1).messages.map((m) => [m.type, m.content[0].text])).toEqual([["user", "继续"]])
   })
 
   test("tool_choice shapes the tools the gateway is given", async () => {

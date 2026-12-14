@@ -289,6 +289,27 @@ function roundBody(conversationId, messages, modelType, prepared) {
   }
 }
 
+// A round's last message must be a user turn. When a tool result arrives after
+// the conversation record was lost, there is no turn to continue; add one
+// explicit user prompt after the result so the history is still a valid round.
+const TOOL_CONTINUATION_PROMPT =
+  "以上是本轮工具调用的结果。请根据这些结果继续回答用户最初的问题；如果需要继续调用工具，请直接调用。"
+
+function roundPlan(conversation, start = 0) {
+  const messages = conversation.slice(start)
+  const selected = messages.length > 0 ? messages : [conversation.at(-1)]
+  if (selected.at(-1)?.type === "tool") {
+    const prompt = {
+      type: "user",
+      messageId: crypto.randomUUID(),
+      content: [{ type: "text", text: TOOL_CONTINUATION_PROMPT }],
+      finished: true,
+    }
+    return { messages: [...selected, prompt], finalMessage: prompt }
+  }
+  return { messages: selected, finalMessage: selected.at(-1) }
+}
+
 function turnBody(conversationId, turnRequestId, message, modelType, configs, prepared) {
   return {
     conversationId,
@@ -374,30 +395,30 @@ export async function converse(client, chat, registry, accountId, uid, sessionHe
       }
     }
     const conversationId = record?.conversationId ?? crypto.randomUUID()
-    const sendAll = () => prepared.conversation
-    const messages = record ? prepared.conversation.slice(start) : sendAll()
+    const plan = roundPlan(prepared.conversation, record ? start : 0)
     let round
     try {
-      round = await postJson(client, ROUND_PATH, roundBody(conversationId, messages.length > 0 ? messages : [prepared.conversation.at(-1)], modelType, prepared))
+      round = await postJson(client, ROUND_PATH, roundBody(conversationId, plan.messages, modelType, prepared))
     } catch (error) {
       // a reused conversation the gateway still holds as running: drop it
       // and send the whole history to a new one, once
       if (!record || !String(error?.message ?? "").includes("执行中")) throw error
       registry.forget(record)
       const freshId = crypto.randomUUID()
-      round = await postJson(client, ROUND_PATH, roundBody(freshId, sendAll(), modelType, prepared))
+      const retry = roundPlan(prepared.conversation)
+      round = await postJson(client, ROUND_PATH, roundBody(freshId, retry.messages, modelType, prepared))
       record = null
-      return await startTurn(freshId, null)
+      return await startTurn(freshId, null, retry.finalMessage)
     }
-    return await startTurn(conversationId, record)
+    return await startTurn(conversationId, record, plan.finalMessage)
 
-    async function startTurn(id, existing) {
+    async function startTurn(id, existing, finalMessage) {
       await postJson(client, EVENT_PATH, { conversationId: id, eventType: "conversation", data: { status: "running" } })
       // a reused conversation keeps its record; a new one gets a record
       const stored = existing ?? registry.remember(persistent ? sessionId : null, id, accountId, uid, modelType)
       const turnRequestId = crypto.randomUUID()
       stored.turnRequestId = turnRequestId
-      const turn = turnBody(id, turnRequestId, prepared.conversation.at(-1), modelType, configs, prepared)
+      const turn = turnBody(id, turnRequestId, finalMessage, modelType, configs, prepared)
       const answer = await runTurn(client, turn, signal, onDelta, stored, registry, choice)
       // the chain: what this request sent, then the assistant answer the
       // gateway gave. The next request's history ends with that same answer,
