@@ -50,6 +50,8 @@ const MAX_ANSWER_CHARS = 100000
 const DEFAULT_FETCH_PROMPT = "提取并返回该网页的主要正文内容"
 const DEFAULT_FETCH_MAX = 50000
 const MAX_FETCH_LENGTH = 100000
+const DEFAULT_WEB_SEARCH_URL = "http://127.0.0.1:3425/mcp/magpie/web-search"
+const MAX_WEB_SEARCH_SECONDS = 120
 const NO_ACCOUNT = "没有已登录的 WorkBuddy 账号。在 magpie 里登录：magpie plugin login workbuddy"
 const LIMIT = (minutes) => `该站点全部账号本轮已用尽，${minutes} 分钟后重置`
 const RISK = "该账号疑似被风控限制（整号级），建议去官方 App 检查"
@@ -676,6 +678,101 @@ async function fetchOnce(sel, site, url, { prompt, maxLength, seconds, signal, a
   return out.title ? `# ${out.title}\n\n${out.content}` : out.content
 }
 
+// searchWeb calls the web_search tool on Magpie's own web-search MCP server.
+// It is deliberately a thin bridge: the search API, provider selection and
+// result formatting stay owned by Magpie's host, while this tool gives agents
+// one WorkBuddy namespaced entry point for quick, structured web results.
+function searchWebTool(options = {}) {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  const endpoint = options.webSearchUrl ?? process.env.WORKBUDDY_TOOLS_WEB_SEARCH_URL ?? DEFAULT_WEB_SEARCH_URL
+  let nextId = 0
+  return {
+    description:
+      "常规网页搜索：调用 Magpie 宿主 web_search，返回带标题、URL 和摘要的结果列表；速度快，适合技术资料、文档和科研信息初筛。需要多轮读页与综合答案时改用 workbuddy_search。",
+    args: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "要搜索的问题" },
+        count: { type: "integer", minimum: 1, maximum: 20, description: "结果数量，1-20，默认 6" },
+        allowed_domains: { type: "array", items: { type: "string" }, description: "只返回这些域名" },
+        blocked_domains: { type: "array", items: { type: "string" }, description: "排除这些域名" },
+        recency_days: { type: "integer", minimum: 1, description: "只返回最近 N 天的页面" },
+        images: { type: "boolean", description: "搜索图片而不是网页" },
+        search_context_size: { type: "string", enum: ["low", "medium", "high"], description: "每个页面返回的上下文量" },
+      },
+      required: ["query"],
+    },
+    async execute(args = {}, ctx = {}) {
+      try {
+        const query = typeof args.query === "string" ? args.query.trim() : ""
+        if (!query) return "执行失败：query 不能为空"
+        const input = { query }
+        if (args.count !== undefined && args.count !== null) {
+          if (!Number.isInteger(args.count) || args.count < 1 || args.count > 20) return "执行失败：count 须为 1-20 的整数"
+          input.count = args.count
+        }
+        for (const key of ["allowed_domains", "blocked_domains"]) {
+          if (args[key] !== undefined && args[key] !== null) {
+            if (!Array.isArray(args[key]) || args[key].some((v) => typeof v !== "string" || !v.trim()))
+              return `执行失败：${key} 须为非空字符串数组`
+            input[key] = args[key].map((v) => v.trim())
+          }
+        }
+        if (args.recency_days !== undefined && args.recency_days !== null) {
+          if (!Number.isInteger(args.recency_days) || args.recency_days < 1) return "执行失败：recency_days 须为正整数"
+          input.recency_days = args.recency_days
+        }
+        if (args.images !== undefined && args.images !== null) {
+          if (typeof args.images !== "boolean") return "执行失败：images 须为布尔值"
+          input.images = args.images
+        }
+        if (args.search_context_size !== undefined && args.search_context_size !== null) {
+          if (!["low", "medium", "high"].includes(args.search_context_size))
+            return "执行失败：search_context_size 须为 low、medium 或 high"
+          input.search_context_size = args.search_context_size
+        }
+        const timeout = Math.min(
+          MAX_WEB_SEARCH_SECONDS,
+          positive(args.timeout_seconds, MAX_WEB_SEARCH_SECONDS),
+        )
+        const signal = AbortSignal.any([AbortSignal.timeout(timeout * 1000), ...(ctx?.abort ? [ctx.abort] : [])])
+        ctx?.abort?.throwIfAborted?.()
+        const id = ++nextId
+        const res = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "web_search", arguments: input },
+          }),
+          signal,
+        })
+        const raw = await res.text()
+        if (!res.ok) return `执行失败：Magpie web_search 失败：HTTP ${res.status} ${cut(raw)}`
+        let frame
+        try {
+          frame = JSON.parse(raw)
+        } catch {
+          return `执行失败：Magpie web_search 返回的不是 JSON：${cut(raw)}`
+        }
+        if (frame?.error) return `执行失败：Magpie web_search 失败：${cut(frame.error.message ?? JSON.stringify(frame.error))}`
+        const result = frame?.result
+        if (!result || result.isError) {
+          const text = result?.content?.map((p) => p.text ?? "").join("\n")
+          return `执行失败：Magpie web_search 失败：${cut(text || "未返回搜索结果")}`
+        }
+        return Array.isArray(result.content)
+          ? result.content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("\n")
+          : ""
+      } catch (e) {
+        return failed(e)
+      }
+    },
+  }
+}
+
 // ---- the plugin ---------------------------------------------------------------
 
 // dirFrom is magpie's config dir as the plugin input carries it: the spec's
@@ -698,7 +795,13 @@ function dirFrom(input, options = {}) {
 // and a fetch of their own); magpie calls it with the plugin input alone.
 export const WorkBuddyToolsPlugin = async (input = {}, options = {}) => {
   const sel = createSelector({ dir: dirFrom(input, options), fetchImpl: options.fetch ?? globalThis.fetch })
-  return { tool: { workbuddy_search: searchTool(sel), workbuddy_fetch: fetchTool(sel) } }
+  return {
+    tool: {
+      workbuddy_search: searchTool(sel),
+      workbuddy_fetch: fetchTool(sel),
+      workbuddy_search_web: searchWebTool({ fetchImpl: options.webSearchFetch ?? options.fetch, webSearchUrl: options.webSearchUrl }),
+    },
+  }
 }
 
 // _internal is where these are handed to a test: magpie's host calls every
@@ -709,6 +812,7 @@ export const _internal = {
   HOURLY,
   NO_ACCOUNT,
   DEFAULT_FETCH_PROMPT,
+  DEFAULT_WEB_SEARCH_URL,
   anchorDate,
   createSelector,
   dirFrom,
@@ -726,6 +830,7 @@ export const _internal = {
   baseOf,
   searchHeaders,
   fetchHeaders,
+  searchWebTool,
   meterHeaders,
   refusal,
   riskBlocked,

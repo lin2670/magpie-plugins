@@ -8,7 +8,7 @@ WorkBuddy 桌面客户端的「联网深度搜索」与「网页读取」，做�
 
 ```
 magpie plugin add ./packages/workbuddy-tools
-magpie tools            # 应列出 workbuddy_search / workbuddy_fetch
+magpie tools            # 应列出 workbuddy_search / workbuddy_fetch / workbuddy_search_web
 ```
 
 前置：先在 magpie 里登录过 WorkBuddy：`magpie plugin login workbuddy`（国际站是 `workbuddy-ai`）。
@@ -19,8 +19,11 @@ magpie tools            # 应列出 workbuddy_search / workbuddy_fetch
 |---|---|---|---|
 | `workbuddy_search` | 深度搜索：WorkBuddy 的 agent 循环（多轮 websearch + 读页 + 综合），返回最终答案正文 | `POST {site}/agenttool/v1/agentic_search`，SSE | 10-60 秒 |
 | `workbuddy_fetch` | 读一个 http(s) 网页，返回服务端清洗后的 Markdown 正文（国内直连，不吃本机证书问题） | `POST {site}/agenttool/v1/webfetch`，JSON | 0.3-2 秒 |
+| `workbuddy_search_web` | 常规网页搜索：薄封装 Magpie 宿主 `web_search`，返回带 URL 和摘要的结果列表 | Magpie MCP `/mcp/magpie/web-search` | 2-8 秒 |
 
 `workbuddy_search` 返回的格式：综合答案正文，然后一行分隔线，再一行元信息（进度 / 站点 / 耗时 / 用了哪个账号键 / credits 变化）。`workbuddy_fetch` 返回 `# 标题` + 正文；没有标题时只有正文。
+
+`workbuddy_search_web` 返回宿主 `web_search` 的原始文本结果（编号、标题、URL、摘要），适合快速检索；需要多轮读页和综合答案时使用 `workbuddy_search`。
 
 ### 参数
 
@@ -42,6 +45,20 @@ magpie tools            # 应列出 workbuddy_search / workbuddy_fetch
 | `site` / `account` | 同上 | | |
 | `max_length` | integer | 50000 | 正文上限，最多 100000 |
 | `timeout_seconds` | integer | 30 | 上限 120；body 里的 `timeout` 传 `min(30, timeout_seconds)` |
+
+`workbuddy_search_web`
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `query` | string | 必填 | 搜索词 |
+| `count` | integer | 6 | 返回结果数，1-20 |
+| `allowed_domains` / `blocked_domains` | string[] | 无 | 只保留 / 排除指定域名 |
+| `recency_days` | integer | 无 | 只返回最近 N 天的页面 |
+| `images` | boolean | false | 搜索图片 |
+| `search_context_size` | `low` / `medium` / `high` | 宿主默认 | 每个页面返回的上下文量 |
+| `timeout_seconds` | integer | 120 | 上限 120 |
+
+`workbuddy_search_web` 默认连接 `http://127.0.0.1:3425/mcp/magpie/web-search`；可用环境变量 `WORKBUDDY_TOOLS_WEB_SEARCH_URL` 覆盖（测试镜像）。
 
 ## 风控与节流
 

@@ -80,7 +80,7 @@ describe("the plugin", () => {
     const plugin = await pluginWith()
     expect(typeof WorkBuddyToolsPlugin).toBe("function")
     expect(Object.keys(plugin)).toEqual(["tool"])
-    expect(Object.keys(plugin.tool).sort()).toEqual(["workbuddy_fetch", "workbuddy_search"])
+    expect(Object.keys(plugin.tool).sort()).toEqual(["workbuddy_fetch", "workbuddy_search", "workbuddy_search_web"])
   })
 
   test("the arguments are JSON Schema, no zod", async () => {
@@ -106,6 +106,52 @@ describe("the plugin", () => {
     })
     expect(tool.workbuddy_fetch.args.required).toEqual(["url"])
     expect(tool.workbuddy_fetch.args.properties.url.type).toBe("string")
+    expect(tool.workbuddy_search_web.args.required).toEqual(["query"])
+    expect(tool.workbuddy_search_web.args.properties.count.maximum).toBe(20)
+  })
+})
+
+describe("workbuddy_search_web", () => {
+  test("bridges the host web_search MCP tool and returns its text", async () => {
+    let seen
+    const fakeFetch = async (url, init) => {
+      seen = { url, body: JSON.parse(init.body) }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "1. Result — https://example.com" }] } }))
+    }
+    const { tool } = await pluginWith({ webSearchFetch: fakeFetch })
+    const out = await tool.workbuddy_search_web.execute({
+      query: "openai codex",
+      count: 3,
+      allowed_domains: ["github.com"],
+      recency_days: 7,
+      search_context_size: "high",
+    })
+    expect(out).toBe("1. Result — https://example.com")
+    expect(seen.url).toBe(_internal.DEFAULT_WEB_SEARCH_URL)
+    expect(seen.body.params.name).toBe("web_search")
+    expect(seen.body.params.arguments).toMatchObject({
+      query: "openai codex",
+      count: 3,
+      allowed_domains: ["github.com"],
+      recency_days: 7,
+      search_context_size: "high",
+    })
+  })
+
+  test("rejects malformed arguments without calling the host", async () => {
+    let calls = 0
+    const { tool } = await pluginWith({ webSearchFetch: async () => { calls++; return new Response("{}") } })
+    expect(await tool.workbuddy_search_web.execute({ query: "" })).toBe("执行失败：query 不能为空")
+    expect(await tool.workbuddy_search_web.execute({ query: "x", count: 21 })).toContain("count")
+    expect(await tool.workbuddy_search_web.execute({ query: "x", search_context_size: "huge" })).toContain("search_context_size")
+    expect(calls).toBe(0)
+  })
+
+  test("turns an MCP error into a concise failure message", async () => {
+    const { tool } = await pluginWith({
+      webSearchFetch: async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { message: "search provider unavailable" } })),
+    })
+    expect(await tool.workbuddy_search_web.execute({ query: "x" })).toBe("执行失败：Magpie web_search 失败：search provider unavailable")
   })
 })
 
