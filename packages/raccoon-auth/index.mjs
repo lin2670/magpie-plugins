@@ -436,10 +436,14 @@ function riskMessage(auth = null, token = "") {
 const DEFAULT_MAX_PER_5MIN = 40
 const DEFAULT_MAX_PER_30MIN = 120
 // prompt tokens are estimated from the body (ceil(chars/3)), never from usage:
-// waiting for an exact number would mean sending the request first
-const DEFAULT_TPM_1MIN = 1_000_000
-const DEFAULT_TPM_5MIN = 4_000_000
-const DEFAULT_TPM_DAILY = 20_000_000
+// waiting for an exact number would mean sending the request first.
+// Raised 2026-12-18: the 1-minute budget was the gate that actually rejected
+// traffic (283 of 323 local 429s since 12-08) while the pulse that actually
+// preceded 200109 was request density, not token volume (1.85M/min on 12-03
+// stayed safe). Daily was also nearly hit at 20M (per account 15-18M on 12-17).
+const DEFAULT_TPM_1MIN = 3_000_000
+const DEFAULT_TPM_5MIN = 8_000_000
+const DEFAULT_TPM_DAILY = 40_000_000
 
 const RATE_WINDOW_5MIN_MS = 5 * 60e3
 const RATE_WINDOW_30MIN_MS = 30 * 60e3
@@ -482,15 +486,22 @@ function rateDenied(label, shown, limit, oldest, span, now) {
 }
 
 // how long until enough of the window's prompts expire for this one to fit;
-// dropping only the oldest row is not enough when the request is large
+// dropping only the oldest row is not enough when the request is large. A
+// request larger than the whole limit can only run on an empty window (see
+// admitChat), so it waits for the newest row to age out — the old code
+// answered "1 second" for that case and the retry was rejected forever.
 function waitForBudget(rows, span, used, estimate, limit, now) {
+  const inWindow = rows.filter((row) => now - row.at < span)
+  if (estimate > limit) {
+    const newest = inWindow.length ? inWindow[inWindow.length - 1].at : now
+    return Math.max(1, Math.ceil((span - (now - newest)) / 1000))
+  }
   let freed = 0
-  for (const row of rows) {
-    if (now - row.at >= span) continue
+  for (const row of inWindow) {
     freed += row.tokens
     if (used - freed + estimate <= limit) return Math.max(1, Math.ceil((span - (now - row.at)) / 1000))
   }
-  return 1 // a single prompt larger than the whole budget can never fit
+  return 1
 }
 
 // admitChat checks one model call against both budgets of its own account.
@@ -517,6 +528,11 @@ function admitChat(auth, raw, token = "", now = Date.now()) {
   ]
   for (const b of budgets) {
     if (b.used + estimate <= b.limit) continue
+    // A single prompt larger than the whole window is admitted when the window
+    // is otherwise empty: otherwise it could never fit and every retry was
+    // rejected forever (93 such calls since 2026-12-08). It then consumes the
+    // window alone, so the next request waits for it to age out.
+    if (b.used === 0) continue
     const wait = waitForBudget(tokens, b.span, b.used, estimate, b.limit, now)
     return {
       ok: false,
@@ -851,7 +867,30 @@ async function exchangeWebCode(code) {
     const v = String(data[key] ?? "").trim()
     if (v) extra[key] = v
   }
-  return { access, refresh, expires: jwtEnd(access) || Date.now() + 3600e3, ...extra }
+  return { access, refresh, expires: jwtEnd(access) || Date.now() + 3600e3, ...extra, profile: await fetchProfile(access) }
+}
+
+// the token pair alone does not name the account (a web sign-in used to land
+// in plugin-auth.json with no accountId/userId/name, so risk-control keys fell
+// to the sub fallback and the account list showed no name). One user_info read
+// with the fresh token fills them in; it is best-effort — a failure leaves the
+// sign-in as good as it was without the fields.
+async function fetchProfile(token) {
+  try {
+    const res = await fetch(`${mainOrigin()}${EP_USER_INFO}`, {
+      headers: accountHeaders(token, "application/json"),
+      signal: AbortSignal.timeout(15_000),
+    })
+    if (!res.ok) return {}
+    const payload = await res.json().catch(() => null)
+    const data = payload && typeof payload.data === "object" && payload.data !== null ? payload.data : {}
+    const name = String(data.name ?? "").trim()
+    const userId = String(data.id ?? "").trim()
+    if (!name && !userId) return {}
+    return { accountId: name || userId, userId: userId || undefined, name: name || undefined }
+  } catch {
+    return {}
+  }
 }
 
 
@@ -1396,8 +1435,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           const { code, error } = parseCallback(pasted, state)
           if (error) return { type: "failed", error }
           try {
-            const { access, refresh, expires, ...office } = await exchangeWebCode(code)
-            return { type: "success", access, refresh, expires, source: "web", ...office }
+            const { access, refresh, expires, profile = {}, ...office } = await exchangeWebCode(code)
+            return { type: "success", access, refresh, expires, source: "web", ...profile, ...office }
           } catch (e) {
             return { type: "failed", error: String(e?.message ?? e) }
           }

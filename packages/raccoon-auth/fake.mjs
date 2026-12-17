@@ -45,6 +45,8 @@ export function fakeRaccoon() {
     claimCalls: [],
     webCode: "web-code-1",
     spentCodes: new Set(),
+    // when >= 400, user_info fails (the sign-in's profile read is best-effort)
+    user_infoStatus: 200,
     grantedFirstLogin: new Set(),
     grantCalls: 0,
     models: [
@@ -76,6 +78,7 @@ export function fakeRaccoon() {
       state.claimCalls = []
       state.webCode = "web-code-1"
       state.spentCodes = new Set()
+      state.user_infoStatus = 200
       state.grantedFirstLogin = new Set()
       state.grantCalls = 0
     },
@@ -194,11 +197,13 @@ export function fakeRaccoon() {
       if (url.pathname === "/api/web/auth/v1/entitlement_info")
         return json(200, { code: 0, data: { office: { pro_enable: true, active_plan: { type: "pro" }, pro_expired_time: "2027-01-01" } } })
 
-      if (url.pathname === "/api/web/auth/v1/user_info")
+      if (url.pathname === "/api/web/auth/v1/user_info") {
+        if (state.user_infoStatus >= 400) return json(state.user_infoStatus, { code: 500, message: "user_info refused" })
         return json(200, {
           code: 0,
           data: {
             name: "chenan",
+            id: "8373133",
             trusted_device: {
               device_bind_state: state.deviceBindState,
               bound: state.deviceBindState === "bound",
@@ -209,6 +214,7 @@ export function fakeRaccoon() {
             },
           },
         })
+      }
 
       if (url.pathname === "/api/web/auth/v1/devices_current_bind") {
         state.bindCalls++

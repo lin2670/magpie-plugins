@@ -104,11 +104,27 @@ describe("sign-in methods", () => {
     expect(result.refresh).toBe("web-refresh-1")
     expect(result.source).toBe("web")
     expect(result.office_org_name).toBe("测试组织")
+    // the sign-in reads the profile once and returns the fields the account
+    // record needs: no more web sign-ins that name no account
+    expect(result.name).toBe("chenan")
+    expect(result.accountId).toBe("chenan")
     // the code is one-time: replaying it fails the exchange (200035)
     const replay = await method.authorize()
     const r2 = await replay.callback(`office-raccoon://auth/callback?code=web-code-1&state=${new URL(replay.url).searchParams.get("state")}`)
     expect(r2.type).toBe("failed")
     expect(r2.error).toContain("重新发起")
+  })
+
+  test("web sign-in: a profile read that fails does not fail the sign-in", async () => {
+    const method = plugin.auth.methods.find((m) => m.label.includes("Web sign-in"))
+    const flow = await method.authorize()
+    const state = new URL(flow.url).searchParams.get("state")
+    fake.state.user_infoStatus = 500
+    const result = await flow.callback(`office-raccoon://auth/callback?code=web-code-1&state=${state}`)
+    expect(result.type).toBe("success")
+    expect(result.access).toBe("web-access-1")
+    expect(result.name).toBeUndefined()
+    expect(result.accountId).toBeUndefined()
   })
 
   test("web sign-in: a bare code is accepted, a foreign URL is not", async () => {
@@ -659,6 +675,62 @@ describe("local throttle", () => {
     }
   })
 
+  test("a single request larger than the whole budget is admitted on an empty window", async () => {
+    const body = { model: "sn-test-1", messages: [{ role: "user", content: "x".repeat(120) }] }
+    const estimate = _internal.estimateTokens(JSON.stringify(body))
+    process.env.RACCOON_TPM_1MIN = String(Math.max(1, estimate - 10))
+    process.env.RACCOON_TPM_5MIN = "100000000"
+    process.env.RACCOON_TPM_DAILY = "100000000"
+    try {
+      saved = { ...saved, deviceBound: true, deviceId: _internal.deriveDeviceId("u1") }
+      const loader = await plugin.auth.loader(getAuth)
+
+      // empty window: the oversized prompt runs once (previously rejected forever)
+      expect((await chat(loader, body)).status).toBe(200)
+
+      // it consumed the window alone, and the next one waits for it to age out
+      const rejected = await chat(loader, body)
+      expect(rejected.status).toBe(429)
+      expect(rejected.text).toContain("token 预算不足")
+      expect(rejected.text).toContain("请约 60 秒后重试")
+      expect(fake.state.chatCalls.length).toBe(1)
+
+      _internal.advanceThrottleForTest(61e3)
+      expect((await chat(loader, body)).status).toBe(200)
+    } finally {
+      delete process.env.RACCOON_TPM_1MIN
+      delete process.env.RACCOON_TPM_5MIN
+      delete process.env.RACCOON_TPM_DAILY
+    }
+  })
+
+  test("an oversized request waits for the window to empty, not one second", async () => {
+    const small = { model: "sn-test-1", messages: [{ role: "user", content: "x".repeat(30) }] }
+    const huge = { model: "sn-test-1", messages: [{ role: "user", content: "x".repeat(600) }] }
+    const smallEst = _internal.estimateTokens(JSON.stringify(small))
+    const hugeEst = _internal.estimateTokens(JSON.stringify(huge))
+    process.env.RACCOON_TPM_1MIN = String(hugeEst - 10 > smallEst ? hugeEst - 10 : smallEst + 1)
+    process.env.RACCOON_TPM_5MIN = "100000000"
+    process.env.RACCOON_TPM_DAILY = "100000000"
+    try {
+      saved = { ...saved, deviceBound: true, deviceId: _internal.deriveDeviceId("u1") }
+      const loader = await plugin.auth.loader(getAuth)
+      expect((await chat(loader, small)).status).toBe(200)
+
+      // 30s later the window still holds the small prompt; the huge one may
+      // only run once the window is empty, i.e. ~30s from now
+      _internal.advanceThrottleForTest(30e3)
+      const rejected = await chat(loader, huge)
+      expect(rejected.status).toBe(429)
+      expect(rejected.text).toContain("请约 30 秒后重试")
+      expect(fake.state.chatCalls.length).toBe(1)
+    } finally {
+      delete process.env.RACCOON_TPM_1MIN
+      delete process.env.RACCOON_TPM_5MIN
+      delete process.env.RACCOON_TPM_DAILY
+    }
+  })
+
   test("a just-unbanned account runs on a quarter of every threshold", async () => {
     saved = {
       ...saved,
@@ -678,7 +750,7 @@ describe("local throttle", () => {
     expect(saved.slowUntil).toBeGreaterThan(Date.now() + 3 * 3600e3)
 
     const limits = _internal.throttleLimits(_internal.accountKey(saved))
-    expect(limits).toEqual({ per5: 10, per30: 30, tpm1: 250_000, tpm5: 1_000_000, tpmDaily: 5_000_000 })
+    expect(limits).toEqual({ per5: 10, per30: 30, tpm1: 750_000, tpm5: 2_000_000, tpmDaily: 10_000_000 })
 
     // 10 calls fit in the slow 5-minute window, the 11th does not
     for (let i = 0; i < 9; i++) expect((await chat(loader)).status).toBe(200)
@@ -732,9 +804,9 @@ describe("local throttle", () => {
     expect(_internal.throttleLimits(key)).toEqual({
       per5: 40,
       per30: 120,
-      tpm1: 1_000_000,
-      tpm5: 4_000_000,
-      tpmDaily: 20_000_000,
+      tpm1: 3_000_000,
+      tpm5: 8_000_000,
+      tpmDaily: 40_000_000,
     })
     process.env.RACCOON_MAX_PER_5MIN = "8"
     process.env.RACCOON_MAX_PER_30MIN = "64"
