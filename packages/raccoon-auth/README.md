@@ -28,11 +28,11 @@ magpie plugin login raccoon     # 选「网页登录」/「从 agent2api 导入�
 | 请求次数 | 30 分钟 120 次 | `RACCOON_MAX_PER_30MIN` | 滑动窗口 |
 | prompt token | 1 分钟 3,000,000 | `RACCOON_TPM_1MIN` | `ceil(body 字符数/3)` 估算 |
 | prompt token | 5 分钟 8,000,000 | `RACCOON_TPM_5MIN` | 同上 |
-| prompt token | 24 小时 40,000,000 | `RACCOON_TPM_DAILY` | 同上 |
+| prompt token | 24 小时 120,000,000 | `RACCOON_TPM_DAILY` | 同上 |
 
 超出上限的**单个**请求在窗口为空时放行一次（占满该窗口，后续等它过期）；此前这种请求永远凑不进窗口，重试恒回「请约 1 秒后重试」。
 
-封禁刚到期时（账号记录里 `restrictedUntil` 已过、且距解封不超过 24 小时）自动进入 **4 小时慢启动观察期**：上述五项阈值全部降为 1/4（5 分钟 10 次、30 分钟 30 次、1 分钟 75 万 / 5 分钟 200 万 / 日 1000 万 token），记录中的 `restrictedUntil` / `restrictedCode` 被清掉、改写为 `slowUntil`；观察期过后恢复正常阈值；更早的历史残留值（例如几天前留下的字段）不会触发观察期，避免健康账号被无谓限速。观察期长度用 `RACCOON_SLOW_START_MS`（默认 `14400000`，即 4 小时）可调。
+封禁刚到期时（账号记录里 `restrictedUntil` 已过、且距解封不超过 24 小时）自动进入 **4 小时慢启动观察期**：上述五项阈值全部降为 1/4（5 分钟 10 次、30 分钟 30 次、1 分钟 75 万 / 5 分钟 200 万 / 日 3000 万 token），记录中的 `restrictedUntil` / `restrictedCode` 被清掉、改写为 `slowUntil`；观察期过后恢复正常阈值；更早的历史残留值（例如几天前留下的字段）不会触发观察期，避免健康账号被无谓限速。观察期长度用 `RACCOON_SLOW_START_MS`（默认 `14400000`，即 4 小时）可调。
 - **模型**：`GET {llmBase}/model_catalog`（失败时沿用上一份已知目录，没有缓存才回落到静态 5 个；重复名首个生效）。目录接口不是模型调用，封禁冷却期照样请求 —— 否则 deepseek/glm 这类模型会随冷却一起从列表里消失。
 - **余额（usage）**：`GET /api/web/points/v1/balance` + `entitlement_info`。
 - **每日签到（checkin）**：`GET /api/web/office/v3/setting_info`（web 会话身份），读其中的 `daily_point_claim`。**2026-12-09 起上游把每日积分从自动发放改成了手动领取**（在网页版或客户端点「领取积分」，要过阿里云验证码），所以插件只如实报告状态、不代领：
@@ -59,7 +59,7 @@ magpie plugin login raccoon     # 选「网页登录」/「从 agent2api 导入�
 | `RACCOON_MAX_PER_30MIN` | `120`（每账号 30 分钟模型调用上限） |
 | `RACCOON_TPM_1MIN` | `3000000`（每账号 1 分钟 prompt token 预算） |
 | `RACCOON_TPM_5MIN` | `8000000`（每账号 5 分钟 prompt token 预算） |
-| `RACCOON_TPM_DAILY` | `40000000`（每账号 24 小时 prompt token 预算） |
+| `RACCOON_TPM_DAILY` | `120000000`（每账号 24 小时 prompt token 预算） |
 | `RACCOON_SLOW_START_MS` | `14400000`（封禁解除后的慢启动观察期，4 小时） |
 | `RACCOON_DESKTOP_VERSION` | `v1.1.5`（`X-Client-Version`，官方客户端升级后覆盖） |
 | `RACCOON_CLIENT_VERSION` | `156.0.0.0`（仅设备绑定 body 使用） |

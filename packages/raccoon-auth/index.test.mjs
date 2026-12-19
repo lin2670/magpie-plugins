@@ -750,7 +750,7 @@ describe("local throttle", () => {
     expect(saved.slowUntil).toBeGreaterThan(Date.now() + 3 * 3600e3)
 
     const limits = _internal.throttleLimits(_internal.accountKey(saved))
-    expect(limits).toEqual({ per5: 10, per30: 30, tpm1: 750_000, tpm5: 2_000_000, tpmDaily: 10_000_000 })
+    expect(limits).toEqual({ per5: 10, per30: 30, tpm1: 750_000, tpm5: 2_000_000, tpmDaily: 30_000_000 })
 
     // 10 calls fit in the slow 5-minute window, the 11th does not
     for (let i = 0; i < 9; i++) expect((await chat(loader)).status).toBe(200)
@@ -806,7 +806,7 @@ describe("local throttle", () => {
       per30: 120,
       tpm1: 3_000_000,
       tpm5: 8_000_000,
-      tpmDaily: 40_000_000,
+      tpmDaily: 120_000_000,
     })
     process.env.RACCOON_MAX_PER_5MIN = "8"
     process.env.RACCOON_MAX_PER_30MIN = "64"

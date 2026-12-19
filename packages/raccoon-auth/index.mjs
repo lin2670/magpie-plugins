@@ -441,9 +441,11 @@ const DEFAULT_MAX_PER_30MIN = 120
 // traffic (283 of 323 local 429s since 12-08) while the pulse that actually
 // preceded 200109 was request density, not token volume (1.85M/min on 12-03
 // stayed safe). Daily was also nearly hit at 20M (per account 15-18M on 12-17).
+// Raised again 2026-12-19 (40M → 120M): all four accounts filled 40M by 10:05
+// with zero upstream 429/200109, while 12-18 ran 42-51M per account safely.
 const DEFAULT_TPM_1MIN = 3_000_000
 const DEFAULT_TPM_5MIN = 8_000_000
-const DEFAULT_TPM_DAILY = 40_000_000
+const DEFAULT_TPM_DAILY = 120_000_000
 
 const RATE_WINDOW_5MIN_MS = 5 * 60e3
 const RATE_WINDOW_30MIN_MS = 30 * 60e3
