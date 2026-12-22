@@ -1,5 +1,5 @@
-// the fake Loomy upstream: the account domain (HMAC-signed SMS login) and
-// the integration gateway (models, chat, points, first-login) on local ports.
+// the fake Loomy upstream: the account domain (HMAC-signed SMS login), the
+// integration gateway, and the Loomy 2.0 workspace on local ports.
 
 import { createHash, createHmac, generateKeyPairSync } from "node:crypto"
 
@@ -35,6 +35,15 @@ export function fakeLoomy() {
     onboardingQueries: 0,
     onboardingCompletes: 0,
     imageCalls: [],
+    summaryReads: 0,
+    checkinCalls: [],
+    workspaceCalls: [],
+    // These are the states returned by the workspace's dailyCheckIn object.
+    checkinStatus: "available",
+    checkinAmount: 5000,
+    checkinError: null,
+    dateChangeOnce: false,
+    today: () => new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10),
     // "quota" answers chat with HTTP 402, "rate" with HTTP 429
     chatError: null,
     passwordLogins: 0,
@@ -54,6 +63,13 @@ export function fakeLoomy() {
       state.onboardingQueries = 0
       state.onboardingCompletes = 0
       state.imageCalls = []
+      state.summaryReads = 0
+      state.checkinCalls = []
+      state.workspaceCalls = []
+      state.checkinStatus = "available"
+      state.checkinAmount = 5000
+      state.checkinError = null
+      state.dateChangeOnce = false
       state.chatError = null
       state.passwordLogins = 0
       state.passwordKeyIssued = 0
@@ -139,6 +155,13 @@ export function fakeLoomy() {
             { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash 0731 (x3.0)", capabilities: { reasoning: true, function_calling: false, vision: true } },
             { id: "glm-5.3-flash", name: "GLM 5.3 Flash(x0.8)", capabilities: { reasoning: false, function_calling: false, vision: true } },
             { id: "plain", name: "No Suffix At All", capabilities: {} },
+            { id: "spark-image", name: "Spark Image", type: "image", capabilities: { vision: true, input_modalities: ["text", "image"], output_modalities: ["image"] } },
+            // A real Loomy catalog calls these type=chat: the output modality,
+            // not its type, identifies the video-generation models.
+            { id: "seedance-2-5", name: "Seedance 2.5", type: "chat", capabilities: { vision: true, input_modalities: ["text", "image", "video"], output_modalities: ["video"] } },
+            { id: "future-video-model", name: "Future Video", type: "video_generation", capabilities: {} },
+            { id: "video-reader", name: "Video Reader", type: "chat", capabilities: { vision: true, input_modalities: ["text", "video"], output_modalities: ["text"] } },
+            { id: "bounded", name: "Bounded", capabilities: {}, context_length: 1000000, max_output_tokens: 131072 },
           ],
         })
       }
@@ -151,7 +174,7 @@ export function fakeLoomy() {
         const ct = req.headers.get("content-type") ?? ""
         if (!/charset\s*=\s*"?utf-8/i.test(ct)) return json(400, { code: "100009", desc: "content-type must name utf-8" })
         const body = await req.json().catch(() => ({}))
-        state.chatCalls.push({ body })
+        state.chatCalls.push({ body, headers: Object.fromEntries(req.headers) })
         const reply = body.stream
           ? new Response(
               [
@@ -170,7 +193,7 @@ export function fakeLoomy() {
       // n > 1 or a non-image model is refused the way the real gateway does.
       if (url.pathname === "/api/v1/images/generations") {
         const body = await req.json().catch(() => ({}))
-        state.imageCalls.push({ body, session: token })
+        state.imageCalls.push({ body, session: token, headers: Object.fromEntries(req.headers) })
         if (body.model !== "spark-image") return json(400, { code: "900010", desc: "model is not an image model" })
         if ((body.n ?? 1) > 1) return json(400, { code: "900011", desc: "n must be 1" })
         if (!body.prompt) return json(400, { code: "900012", desc: "prompt required" })
@@ -209,5 +232,44 @@ export function fakeLoomy() {
     },
   })
 
-  return { account, gateway, state, accountUrl: `http://127.0.0.1:${account.port}`, gatewayUrl: `http://127.0.0.1:${gateway.port}` }
+  // The workspace has its own success/data envelope (rather than the
+  // integration gateway's code/desc) and accepts token + X-Loomy-Client.
+  const workspace = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url)
+      const token = req.headers.get("token") ?? ""
+      if (token !== state.session) return json(401, { success: false, code: "UNAUTHENTICATED", error: "session refused" })
+      if (req.headers.get("x-loomy-client") !== "loomy-desktop/2.0.0") return json(400, { success: false, code: "CLIENT_REQUIRED", error: "client identity missing" })
+      state.workspaceCalls.push({ path: url.pathname, headers: Object.fromEntries(req.headers) })
+      const summary = () => ({
+        success: true,
+        data: {
+          permanent: 1443,
+          daily: state.checkinStatus === "claimed" ? state.checkinAmount : 0,
+          dailyCheckIn: { status: state.checkinStatus, amount: state.checkinAmount, businessDate: state.today(), resetsAt: `${state.today()}T16:00:00.000Z` },
+        },
+      })
+      if (url.pathname === "/api/workspace/auth/points-summary") {
+        state.summaryReads++
+        return json(200, summary())
+      }
+      if (url.pathname === "/api/workspace/points/daily-check-in") {
+        const body = await req.json().catch(() => ({}))
+        state.checkinCalls.push({ body, headers: Object.fromEntries(req.headers) })
+        if (state.checkinError) return json(200, { success: false, code: state.checkinError, error: state.checkinError })
+        if (state.dateChangeOnce) {
+          state.dateChangeOnce = false
+          return json(200, { success: false, code: "DAILY_CHECK_IN_DATE_CHANGED", error: "business date changed" })
+        }
+        if (body.businessDate !== state.today()) return json(200, { success: false, code: "DAILY_CHECK_IN_DATE_CHANGED", error: "wrong business date" })
+        if (state.checkinStatus !== "available") return json(200, { success: false, code: "NOT_AVAILABLE", error: "not available" })
+        state.checkinStatus = "claimed"
+        return json(200, summary())
+      }
+      return json(404, { success: false, code: "NOT_FOUND", error: "no route" })
+    },
+  })
+
+  return { account, gateway, workspace, state, accountUrl: `http://127.0.0.1:${account.port}`, gatewayUrl: `http://127.0.0.1:${gateway.port}`, workspaceUrl: `http://127.0.0.1:${workspace.port}` }
 }

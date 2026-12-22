@@ -48,7 +48,13 @@ const env = (name, fallback) => {
   return v ? v.replace(/\/+$/, "") : fallback
 }
 const integrationBase = () => env("LOOMY_POINTS_BASE_URL", "https://loomyad.xunfei.cn")
+const workspaceBase = () => env("LOOMY_WORKSPACE_BASE_URL", "https://loomy.xunfei.cn")
 const xfyunBase = () => env("LOOMY_XFYUN_BASE_URL", "https://account.xfinfr.com")
+// The desktop's identity on model requests is distinct from the older
+// loomy-version field the gateway still accepts for compatibility.
+const CLIENT_IDENTITY = () => env("LOOMY_CLIENT_IDENTITY", "loomy-desktop/2.0.0")
+const CLIENT_KERNEL = () => env("LOOMY_CLIENT_KERNEL", "pi/1.4.0")
+const CLIENT_VERSION = () => env("LOOMY_CLIENT_VERSION", "0.9.39")
 const accessKeyId = () => env("LOOMY_XFYUN_ACCESS_KEY_ID", "2thryby66wxi53sk")
 const accessKeySecret = () => env("LOOMY_XFYUN_ACCESS_KEY_SECRET", "zsak6eadrbawz683wf5r3m2snrwj868r")
 const appId = () => env("LOOMY_XFYUN_APP_ID", "GM3LOOMY")
@@ -112,6 +118,7 @@ const msgidOf = (payload) =>
     .map((value) => String(value ?? "").trim())
     .find((value) => value) ?? ""
 
+const beijingDate = (now = Date.now()) => new Date(now + 8 * 3600e3).toISOString().slice(0, 10)
 const beijingMidnight = () => Math.floor((Date.now() + 8 * 3600e3) / 86400e3) * 86400e3 + 86400e3 - 8 * 3600e3
 
 class SignedOut extends Error {}
@@ -177,15 +184,177 @@ async function signedPost(pathname, body) {
   return payload
 }
 
+// Workspace's envelope differs from the integration gateway: success/data,
+// and code names such as UNAUTHENTICATED rather than 000000/020002. The
+// caller handles business failures after the response has been read.
+const WORKSPACE_AUTH_CODES = new Set([
+  ...AUTH_CODES,
+  "UNAUTHENTICATED",
+  "UNAUTHORIZED",
+  "AUTH_UNAUTHORIZED",
+  "AUTH_TOKEN_EXPIRED",
+  "TOKEN_EXPIRED",
+  "SESSION_EXPIRED",
+])
+
+async function workspaceRequest(path, session, body) {
+  if (!session?.trim()) throw new SignedOut("Loomy 账号缺少 session")
+  const res = await fetch(`${workspaceBase()}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      token: session,
+      Authorization: `Bearer ${session}`,
+      Accept: "application/json",
+      "X-Loomy-Client": CLIENT_IDENTITY(),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+  })
+  const payload = await res.json().catch(() => null)
+  const code = String(payload?.code ?? payload?.error?.code ?? "").trim()
+  if (res.status === 401 || res.status === 403 || WORKSPACE_AUTH_CODES.has(code)) throw expired("Loomy 登录态已失效，请重新登录")
+  if (!res.ok || !payload || typeof payload !== "object") throw new Error(`Loomy Workspace 接口返回 HTTP ${res.status}`)
+  return payload
+}
+
+function workspaceFailure(payload) {
+  const code = String(payload?.code ?? "").trim()
+  const message = String(payload?.error ?? payload?.desc ?? payload?.message ?? "").trim()
+  return { code, message }
+}
+
+function workspaceSummary(payload) {
+  return payload?.success === true && payload.data && typeof payload.data === "object" ? payload.data : null
+}
+
+// ── the request identity on Loomy's model gateway ─────────────────────────
+
+function incomingHeaders(input, init) {
+  const merged = new Headers(input instanceof Request ? input.headers : undefined)
+  new Headers(init?.headers).forEach((value, key) => merged.set(key, value))
+  return merged
+}
+
+// Keep tracking values printable and bounded; none of them is an auth value.
+function trackingHeader(headers, name) {
+  const value = headers.get(name)?.trim() ?? ""
+  return value && value.length <= 256 && /^[\x21-\x7e]+$/.test(value) ? value : ""
+}
+
+function digest(value) {
+  return createHash("sha256").update(value).digest("hex")
+}
+
+// The device id belongs to the Loomy account, not to this computer or a
+// downstream caller. Without an account uid there is no honest stable id to
+// send, so the header is omitted instead of sharing a fixed anonymous value.
+function deviceId(uid) {
+  const clean = String(uid ?? "").trim()
+  if (!clean) return ""
+  const hex = digest(`loomy-device:${clean}`)
+  const variant = ((Number.parseInt(hex[16], 16) & 3) | 8).toString(16)
+  return `desktop-${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+function randomTraceparent() {
+  return `00-${randomUUID().replaceAll("-", "")}-${randomUUID().replaceAll("-", "").slice(0, 16)}-01`
+}
+
+function modelHeaders(session, headers, { image = false, uid = "" } = {}) {
+  const affinityInput = trackingHeader(headers, "x-session-affinity")
+  let chatId = trackingHeader(headers, "chatid")
+  let affinity = affinityInput
+  if (!chatId) {
+    // magpie normalizes the agent's conversation into X-Magpie-Session. The
+    // other names are only fallbacks for direct plugin callers.
+    const conversation = trackingHeader(headers, "x-magpie-session")
+      || trackingHeader(headers, "x-opencode-session")
+      || trackingHeader(headers, "x-session-id")
+      || affinityInput
+    if (conversation) {
+      const hex = digest(conversation)
+      chatId = `chat-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
+      if (affinity && affinity !== conversation) affinity = ""
+    } else {
+      chatId = `chat-${randomUUID()}`
+      affinity = ""
+    }
+  }
+  affinity ||= `ses_${digest(chatId).slice(0, 24)}`
+  const msgId = trackingHeader(headers, "msgid") || trackingHeader(headers, "x-request-id") || `msg-${randomUUID()}`
+  const turnId = trackingHeader(headers, "turnid") || msgId
+  const trace = trackingHeader(headers, "traceparent")
+  const traceparent = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i.test(trace)
+    && !/^00-0{32}-/.test(trace) && !/-[0]{16}-[0-9a-f]{2}$/i.test(trace)
+    ? trace.toLowerCase() : randomTraceparent()
+  const result = {
+    "Content-Type": "application/json;charset=utf-8",
+    Accept: image ? "application/json" : "text/event-stream",
+    token: session,
+    Authorization: `Bearer ${session}`,
+    "X-Loomy-Client": CLIENT_IDENTITY(),
+    "X-Loomy-Kernel": CLIENT_KERNEL(),
+    traceparent,
+    ChatId: chatId,
+    MsgId: msgId,
+    TurnId: turnId,
+    "x-session-affinity": affinity,
+    InvokeOrigin: "user",
+    "X-Loomy-Request-Purpose": image ? "image.generate" : "chat.message",
+  }
+  if (!image) result["loomy-version"] = CLIENT_VERSION()
+  const device = deviceId(uid)
+  if (device) result["X-Loomy-Device-ID"] = device
+  return result
+}
+
+// ── Loomy 2.0 daily workspace grant ───────────────────────────────────────
+
+async function dailyGrant(session) {
+  const submit = async (businessDate) => {
+    const payload = await workspaceRequest("/api/workspace/points/daily-check-in", session, { businessDate })
+    const failure = workspaceFailure(payload)
+    const checkin = workspaceSummary(payload)?.dailyCheckIn
+    if (checkin?.status === "claimed" && checkin.businessDate === businessDate) {
+      const amount = toNum(checkin.amount)
+      return { outcome: "claimed", ...(amount == null ? {} : { credit: amount }), message: `每日赠送额度已激活（今日 ${amount ?? "已确认"} 积分）` }
+    }
+    return { ...failure, failed: true }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const payload = await workspaceRequest("/api/workspace/auth/points-summary", session)
+    const data = workspaceSummary(payload)
+    if (!data) {
+      const failure = workspaceFailure(payload)
+      return { outcome: "failed", message: `每日签到状态读取失败：${failure.message || failure.code || "上游未返回有效积分摘要"}` }
+    }
+    const checkin = data.dailyCheckIn
+    if (checkin?.status === "claimed") return { outcome: "done", message: "今日已领取每日赠送额度" }
+    if (checkin?.status === "inactive") return { outcome: "inactive", message: "今日每日签到活动未开启" }
+    if (checkin?.status !== "available") return { outcome: "ineligible", message: `当前每日签到状态不可领取（${checkin?.status ?? "未返回"}）` }
+    const businessDate = typeof checkin.businessDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(checkin.businessDate) ? checkin.businessDate : beijingDate()
+    const result = await submit(businessDate)
+    if (!result.failed) return result
+    if (result.code === "DAILY_CHECK_IN_DATE_CHANGED" && attempt === 0) continue
+    if (result.code === "FREE_REWARD_VERIFICATION_REQUIRED") return { outcome: "captcha", message: "今日签到需要安全验证，请在 Loomy 客户端内手动领取" }
+    if (result.code === "FREE_REWARD_REJECTED") return { outcome: "ineligible", message: result.message || "当前账号暂不满足每日积分领取条件" }
+    return { outcome: "failed", message: `每日赠送额度激活失败：${result.message || result.code || "上游未确认领取结果"}` }
+  }
+  return { outcome: "failed", message: "每日签到业务日期连续变化，请稍后核对" }
+}
+
 // one request on the integration gateway with the session's double headers
 // (the model and points gateways prefer different header names; the client
 // sends both, and so does this)
-async function tokenRequest(method, path, session, body) {
+async function tokenRequest(method, path, session, body, { signal } = {}) {
   if (!session?.trim()) throw new SignedOut("Loomy 账号缺少 session")
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT)
   const init = {
     method,
     headers: { token: session, Authorization: `Bearer ${session}` },
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   }
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json"
@@ -217,14 +386,10 @@ function classifyFailure(status, payload) {
 // image generation/editing: the same gateway and the same double auth
 // headers as chat; the request and the answer are OpenAI-shaped and pass
 // through unchanged
-async function imagesRequest(body, session, init) {
+async function imagesRequest(body, session, init, auth, headers) {
   const res = await fetch(`${modelBase()}/images/generations`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json;charset=utf-8",
-      token: session,
-      Authorization: `Bearer ${session}`,
-    },
+    headers: modelHeaders(session, headers, { image: true, uid: auth?.userId }),
     body: JSON.stringify(body),
     signal: init?.signal,
   })
@@ -365,6 +530,94 @@ function splitRateSuffix(name) {
   }
   return { name: trimmed, rate: undefined }
 }
+// A video input on a chat model (GLM, Qwen) is not a video-generation
+// capability. Loomy marks Seedance as type=chat too, so output_modalities is
+// the decisive field in the real catalog.
+function outputModalities(entry) {
+  const values = entry?.output_modalities ?? entry?.capabilities?.output_modalities
+  return Array.isArray(values) ? values.filter((v) => typeof v === "string").map((v) => v.trim().toLowerCase()) : []
+}
+
+function isVideoModelId(id) {
+  const lower = String(id ?? "").trim().toLowerCase()
+  return lower === "seedance" || /^(?:seedance[-._]|.*[-._/]seedance)/.test(lower)
+}
+
+function isVideoGeneration(entry) {
+  const videoKind = (value) => typeof value === "string" && ["video", "video_generation", "video-generation", "text2video", "image2video", "t2v", "i2v"].includes(value.trim().toLowerCase())
+  const protocol = String(entry?.protocol ?? "").trim().toLowerCase()
+  return ["type", "kind", "model_type", "category"].some((key) => videoKind(entry?.[key]))
+    || outputModalities(entry).includes("video")
+    || entry?.video_generation === true
+    || entry?.supports_video_generation === true
+    || entry?.capabilities?.video_generation === true
+    || ["video", "video_generation", "video-generation"].includes(protocol)
+    || protocol.startsWith("video/") || protocol.startsWith("video_")
+    || isVideoModelId(entry?.id)
+}
+
+const videoModelIds = new Set()
+const knownModelIds = new Set()
+let catalogCheckedAt = 0
+let catalogProbe = null
+const CATALOG_TTL = 10 * 60_000
+
+// Keep every id the directory listed, and separately the video models it
+// identified by type/output/protocol (not only a seedance-shaped id).
+function rememberCatalog(entries) {
+  if (!Array.isArray(entries)) return
+  for (const entry of entries) {
+    const id = typeof entry?.id === "string" ? entry.id.trim().toLowerCase() : ""
+    if (!id) continue
+    knownModelIds.add(id)
+    if (isVideoGeneration(entry)) videoModelIds.add(id)
+  }
+}
+
+// The host normally calls provider.models before forwarding, but a fresh
+// process can receive a direct call first. Upstream refreshes a missing
+// catalog in that case; do the same (with a TTL so an unknown custom model
+// does not fetch on every turn). Only a successful read starts the TTL.
+async function identifyVideoModel(session, model, signal) {
+  if (isVideoModel(model)) return true
+  const lower = String(model ?? "").trim().toLowerCase()
+  if (!lower || knownModelIds.has(lower) || Date.now() - catalogCheckedAt < CATALOG_TTL) return false
+  if (!catalogProbe) {
+    catalogProbe = (async () => {
+      const payload = await tokenRequest("GET", "/api/v1/models", session, undefined, { signal })
+      const code = codeOf(payload)
+      if (code && code !== OK) throw new Error(messageOf(payload) || `code=${code}`)
+      catalogCheckedAt = Date.now()
+      rememberCatalog(payload?.data)
+    })().finally(() => {
+      catalogProbe = null
+    })
+  }
+  try {
+    await catalogProbe
+  } catch {
+    return false
+  }
+  return isVideoModel(model)
+}
+
+function isVideoModel(id) {
+  const lower = String(id ?? "").trim().toLowerCase()
+  return isVideoModelId(lower) || videoModelIds.has(lower)
+}
+
+function stripStaleVideoModels(models) {
+  if (!models || typeof models !== "object") return models
+  for (const id of Object.keys(models)) {
+    if (isVideoModel(id)) delete models[id]
+  }
+  return models
+}
+
+function videoUnsupported() {
+  return new Response(JSON.stringify({ error: { message: "Loomy 视频生成模型暂不支持；当前仅支持对话与图片生成/编辑模型", code: "video_generation_unsupported" } }), { status: 400, headers: { "content-type": "application/json" } })
+}
+
 function catalogModel(entry) {
   const id = String(entry?.id ?? "").trim()
   if (!id) return null
@@ -373,13 +626,14 @@ function catalogModel(entry) {
   const config = { name: name || id }
   const limit = {}
   const context = toNum(entry?.context_window ?? entry?.context_length ?? entry?.limit?.context)
-  const output = toNum(entry?.max_tokens ?? entry?.limit?.output)
+  const output = toNum(entry?.max_tokens ?? entry?.max_output_tokens ?? entry?.limit?.output)
   if (context != null) limit.context = context
   if (output != null) limit.output = output
   if (Object.keys(limit).length) config.limit = limit
   if (caps.reasoning) config.reasoning = true
   if (caps.function_calling) config.tool_call = true
-  if (caps.vision) config.modalities = { input: ["text", "image"], output: ["text"] }
+  const input = Array.isArray(caps.input_modalities) ? caps.input_modalities.filter((v) => ["text", "image", "video", "audio", "pdf"].includes(v)) : []
+  if (caps.vision || input.length > 1) config.modalities = { input: input.length ? input : ["text", "image"], output: ["text"] }
   if (rate) config.rate = rate
   return { id, config }
 }
@@ -542,7 +796,9 @@ export async function LoomyAuthPlugin({ client } = {}) {
             }
             const session = (await getAuth())?.access ?? a.access
             if (!session) return errorResponse(401, "Loomy 登录态缺失，请重新登录")
-            if (isImages) return imagesRequest(chat, session, init)
+            if (await identifyVideoModel(session, chat.model, init.signal)) return videoUnsupported()
+            const headers = incomingHeaders(input, init)
+            if (isImages) return imagesRequest(chat, session, init, a, headers)
 
             // the body as Loomy's own client writes it: reasoning folded to
             // its three levels, and deepseek's images as base64 markers
@@ -554,14 +810,7 @@ export async function LoomyAuthPlugin({ client } = {}) {
             try {
               res = await fetch(`${modelBase()}/chat/completions`, {
                 method: "POST",
-                headers: {
-                  // charset=utf-8 is load-bearing: without it the upstream
-                  // reads the body as GBK and CJK text arrives corrupted
-                  "Content-Type": "application/json;charset=utf-8",
-                  Accept: "text/event-stream",
-                  token: session,
-                  Authorization: `Bearer ${session}`,
-                },
+                headers: modelHeaders(session, headers, { uid: a.userId }),
                 body: JSON.stringify(chat),
                 signal: init.signal,
               })
@@ -624,35 +873,41 @@ export async function LoomyAuthPlugin({ client } = {}) {
           return { error: String(e?.message ?? e), signIn: e?.signIn === "expired" ? "expired" : "kept" }
         }
       },
-      // the daily grant: the first login of the vendor's day refreshes the
-      // daily wallet; the same call pressed here keeps it refreshed for an
-      // account that isn't logging in (agent2api checkin.rs). The one-time
-      // newbie tasks ride along: a not-yet-settled account gets its unclaimed
-      // keys reported once (the vendor credits real points, idempotent), the
-      // outcome lands in the account record, and every later check-in skips
-      // the scan entirely — settled means settled (agent2api onboarding.rs:
-      // one-time welfare never joins the daily loop again).
+      // Loomy 2.0's daily grant is an explicit workspace check-in, not the
+      // legacy first-login profile initialization. Read the status first so
+      // a repeated daily run does not submit a second grant. The one-time
+      // newbie tasks still ride along after a successful/eligible daily
+      // result, once per account.
       async checkin(getAuth) {
         const a = await getAuth()
         if (a?.type !== "oauth" || !a.access) throw new SignedOut("Loomy：未登录")
-        let payload
+        let grant
         try {
-          payload = await tokenRequest("POST", "/api/v1/points/first-login", a.access, {})
+          grant = await dailyGrant(a.access)
         } catch (e) {
-          if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("Loomy 登录态已失效，无法刷新每日积分（请重新登录）")
-          return { outcome: "failed", message: `每日积分刷新失败：${e?.message ?? e}` }
+          if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("Loomy 登录态已失效，无法领取每日积分（请重新登录）")
+          return { outcome: "failed", message: `每日积分领取失败：${e?.message ?? e}` }
         }
-        const code = codeOf(payload)
-        if (AUTH_CODES.has(code)) throw expired("Loomy 登录态已失效，无法刷新每日积分（请重新登录）")
-        if (code !== OK) return { outcome: "failed", message: `每日积分刷新失败：${messageOf(payload) || `code=${code}`}` }
-        // no "amount earned" field exists on this endpoint: dailyBalance is
-        // the refreshed *balance after*, not the grant (the reference reads
-        // it only as a display hint) — so no credit is claimed
-        const daily = toNum(payload?.data?.dailyBalance ?? payload?.data?.data?.dailyBalance)
-        const dailyMsg = daily != null ? `每日赠送积分已刷新（当前 ${daily}）` : "每日赠送积分已刷新"
+        const dailyMsg = grant.message
+        if (grant.outcome === "claimed") {
+          // The POST response is the claim verdict; this second read verifies
+          // that the wallet actually changed, instead of reporting a balance
+          // returned by a legacy no-op as a new grant.
+          try {
+            const summary = await workspaceRequest("/api/workspace/auth/points-summary", a.access)
+            const data = workspaceSummary(summary)
+            const daily = toNum(data?.daily)
+            if (data?.dailyCheckIn?.status === "claimed" && daily != null) grant.message = `每日赠送额度已激活（当前每日余额 ${daily}）`
+          } catch (e) {
+            if (e?.signIn === "expired") throw e
+            // The claim is already confirmed. A failed display-only refresh must
+            // not submit it again or turn it into an unconfirmed new grant.
+          }
+        }
+        if (grant.outcome === "failed" || grant.outcome === "captcha") return grant
 
         // the newbie tasks, once per account
-        if (a.onboardingSettled) return { outcome: "claimed", message: dailyMsg }
+        if (a.onboardingSettled) return grant
         let claimed = 0
         let claimedPoints = 0
         let scanError = null
@@ -687,9 +942,10 @@ export async function LoomyAuthPlugin({ client } = {}) {
             }
           } catch {}
         }
-        if (scanError) return { outcome: "claimed", message: `${dailyMsg}；新手任务扫描失败：${scanError}` }
-        if (claimed > 0) return { outcome: "claimed", credit: claimedPoints, message: `${dailyMsg}；新手任务领取 ${claimed} 项 +${claimedPoints} 积分` }
-        return { outcome: "claimed", message: `${dailyMsg}${a.onboardingSettled ? "" : "；新手任务均已领取"}` }
+        const dailyCredit = toNum(grant.credit)
+        if (scanError) return { ...grant, message: `${dailyMsg}；新手任务扫描失败：${scanError}` }
+        if (claimed > 0) return { ...grant, credit: (dailyCredit ?? 0) + claimedPoints, message: `${dailyMsg}；新手任务领取 ${claimed} 项 +${claimedPoints} 积分` }
+        return { ...grant, message: `${dailyMsg}${a.onboardingSettled ? "" : "；新手任务均已领取"}` }
       },
       methods,
     },
@@ -714,11 +970,17 @@ export async function LoomyAuthPlugin({ client } = {}) {
           const payload = await tokenRequest("GET", "/api/v1/models", auth.access)
           if (codeOf(payload) && codeOf(payload) !== OK) return p.models
           const entries = Array.isArray(payload?.data) ? payload.data : []
+          catalogCheckedAt = Date.now()
+          rememberCatalog(entries)
           for (const entry of entries) {
+            if (isVideoGeneration(entry)) continue
             const m = catalogModel(entry)
             if (!m) continue
             p.models[m.id] = m.config
           }
+          // magpie hands back the previous catalog as p.models. Remove only
+          // the video ids this provider knows; leave host-defined models.
+          stripStaleVideoModels(p.models)
           return p.models
         } catch {
           return p.models
@@ -742,6 +1004,15 @@ export const _internal = {
   rewriteImagesToTags,
   splitRateSuffix,
   catalogModel,
+  deviceId,
+  isVideoGeneration,
+  modelHeaders,
+  dailyGrant,
+  resetCatalogForTests() {
+    videoModelIds.clear()
+    knownModelIds.clear()
+    catalogCheckedAt = 0
+  },
   normalizePhone,
   makeBase,
   agent2apiAccounts,

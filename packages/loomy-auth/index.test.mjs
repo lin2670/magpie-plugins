@@ -29,6 +29,7 @@ beforeAll(async () => {
   ])
   db.close()
   process.env.LOOMY_POINTS_BASE_URL = fake.gatewayUrl
+  process.env.LOOMY_WORKSPACE_BASE_URL = fake.workspaceUrl
   process.env.LOOMY_XFYUN_BASE_URL = fake.accountUrl
   process.env.AGENT2API_DB = dbPath
 })
@@ -36,12 +37,14 @@ beforeAll(async () => {
 afterAll(() => {
   fake.account.stop(true)
   fake.gateway.stop(true)
+  fake.workspace.stop(true)
   rmSync(tmpDir, { recursive: true, force: true })
 })
 
 beforeEach(async () => {
   fake.state.reset()
-  saved = { type: "oauth", access: fake.state.session, expires: 0, accountId: "138****8000", name: "138****8000", source: "agent2api" }
+  _internal.resetCatalogForTests()
+  saved = { type: "oauth", access: fake.state.session, expires: 0, accountId: "138****8000", userId: "u9", name: "138****8000", source: "agent2api" }
   plugin = await LoomyAuthPlugin({ client })
 })
 
@@ -178,6 +181,19 @@ describe("sign-in methods", () => {
 })
 
 describe("chat", () => {
+  test("a video model the live catalog identifies is refused on a fresh direct call", async () => {
+    _internal.resetCatalogForTests()
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "future-video-model", stream: false, messages: [] }),
+    })
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe("video_generation_unsupported")
+    expect(fake.state.chatCalls).toHaveLength(0)
+    expect(fake.state.modelsReads).toBe(1)
+  })
+
   test("forwards with the double auth headers and streams through", async () => {
     const loader = await plugin.auth.loader(getAuth)
     const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/v1/chat/completions`.replace("/v1/v1/", "/api/v1/"), {
@@ -190,6 +206,17 @@ describe("chat", () => {
     expect(text).toContain("data: [DONE]")
     expect(fake.state.chatCalls.length).toBe(1)
     expect(fake.state.chatCalls[0].body.model).toBe("spark-x")
+  })
+
+  test("conversation ids remain stable for magpie and fallback session headers", async () => {
+    for (const name of ["x-magpie-session", "x-session-id", "x-opencode-session"]) {
+      const first = _internal.modelHeaders("session", new Headers({ [name]: "conversation-1" }), { uid: "u9" })
+      const next = _internal.modelHeaders("session", new Headers({ [name]: "conversation-1" }), { uid: "u9" })
+      expect(next.ChatId).toBe(first.ChatId)
+      expect(next["x-session-affinity"]).toBe(first["x-session-affinity"])
+      expect(next.MsgId).not.toBe(first.MsgId)
+      expect(next["X-Loomy-Device-ID"]).toBe(_internal.deviceId("u9"))
+    }
   })
 
   test("reasoning effort folds to low/medium/high", async () => {
@@ -209,6 +236,86 @@ describe("chat", () => {
     expect(fake.state.chatCalls[0].body.reasoning_effort).toBe("low")
     expect(fake.state.chatCalls[1].body.reasoning_effort).toBe("high")
     expect(fake.state.chatCalls[2].body.reasoning_effort).toBeUndefined()
+  })
+
+  test("chat carries the 2.0 client identity and stable conversation tracking", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    for (let i = 0; i < 2; i++) {
+      const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+        method: "POST",
+        headers: { "x-magpie-session": "conversation-a" },
+        body: JSON.stringify({ model: "spark-x", stream: false, messages: [] }),
+      })
+      expect(res.status).toBe(200)
+    }
+    const [first, next] = fake.state.chatCalls
+    for (const call of [first, next]) {
+      expect(call.headers["x-loomy-client"]).toBe("loomy-desktop/2.0.0")
+      expect(call.headers["x-loomy-kernel"]).toBe("pi/1.4.0")
+      expect(call.headers["x-loomy-device-id"]).toBe(_internal.deviceId("u9"))
+      expect(call.headers["loomy-version"]).toBe("0.9.39")
+      expect(call.headers["x-loomy-request-purpose"]).toBe("chat.message")
+      expect(call.headers.invokeorigin).toBe("user")
+      expect(call.headers.traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+      expect(call.headers["x-session-affinity"]).toMatch(/^ses_[0-9a-f]{24}$/)
+    }
+    expect(first.headers.chatid).toMatch(/^chat-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+    expect(next.headers.chatid).toBe(first.headers.chatid)
+    expect(next.headers["x-session-affinity"]).toBe(first.headers["x-session-affinity"])
+    expect(next.headers.msgid).toMatch(/^msg-[0-9a-f-]{36}$/)
+    expect(next.headers.msgid).not.toBe(first.headers.msgid)
+    expect(next.headers.turnid).toBe(next.headers.msgid)
+    // a downstream auth header never replaces the account's session
+    expect(first.headers.token).toBe("sess-1")
+    expect(first.headers.authorization).toBe("Bearer sess-1")
+  })
+
+  test("images use the same identity with the image purpose, but no chat version", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/images/generations`, {
+      method: "POST",
+      headers: { "x-magpie-session": "image-conversation" },
+      body: JSON.stringify({ model: "spark-image", prompt: "a cat" }),
+    })
+    expect(res.status).toBe(200)
+    const headers = fake.state.imageCalls[0].headers
+    expect(headers["x-loomy-client"]).toBe("loomy-desktop/2.0.0")
+    expect(headers["x-loomy-kernel"]).toBe("pi/1.4.0")
+    expect(headers["x-loomy-device-id"]).toBe(_internal.deviceId("u9"))
+    expect(headers["x-loomy-request-purpose"]).toBe("image.generate")
+    expect(headers["loomy-version"]).toBeUndefined()
+    expect(headers.accept).toBe("application/json")
+  })
+
+  test("video generation is refused locally for chat and images", async () => {
+    const loader = await plugin.auth.loader(getAuth)
+    for (const path of ["chat/completions", "images/generations"]) {
+      const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/${path}`, {
+        method: "POST",
+        body: JSON.stringify({ model: "Seedance-2-5", stream: false, prompt: "cat", messages: [] }),
+      })
+      expect(res.status).toBe(400)
+      const payload = await res.json()
+      expect(payload.error.message).toContain("视频生成")
+      expect(payload.error.code).toBe("video_generation_unsupported")
+    }
+    expect(fake.state.chatCalls).toHaveLength(0)
+    expect(fake.state.imageCalls).toHaveLength(0)
+  })
+
+  test("without a uid there is no fake device id, and a different session gets a different ChatId", async () => {
+    delete saved.userId
+    const loader = await plugin.auth.loader(getAuth)
+    for (const session of ["one", "two"]) {
+      await loader.fetch(`${fake.gatewayUrl}/api/v1/chat/completions`, {
+        method: "POST",
+        headers: { "x-magpie-session": session },
+        body: JSON.stringify({ model: "spark-x", stream: false, messages: [] }),
+      })
+    }
+    const [one, two] = fake.state.chatCalls
+    expect(one.headers["x-loomy-device-id"]).toBeUndefined()
+    expect(two.headers.chatid).not.toBe(one.headers.chatid)
   })
 
   test("deepseek images become base64 markers merged into the text", async () => {
@@ -318,29 +425,87 @@ describe("chat", () => {
 })
 
 describe("checkin", () => {
-  test("first-login is pressed and the daily balance reported", async () => {
+  test("reads the 2.0 status before claiming the daily grant and sweeps the newbie tasks", async () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    // dailyBalance is the refreshed balance, not a grant amount: no credit
-    // from the daily grant alone — but the newbie-task sweep that rides along
-    // claims all eight one-time keys on the first check-in
-    expect(result.credit).toBe(_internal.ONBOARDING_TOTAL)
+    expect(result.credit).toBe(5000 + _internal.ONBOARDING_TOTAL)
     expect(result.message).toContain("5000")
     expect(result.message).toContain("新手任务")
-    expect(fake.state.firstLoginCalls).toBe(1)
-    // the vendor credited the eight keys once, and the account settled
+    expect(fake.state.summaryReads).toBe(2)
+    expect(fake.state.checkinCalls).toHaveLength(1)
+    expect(fake.state.checkinCalls[0].body).toEqual({ businessDate: fake.state.today() })
+    expect(fake.state.checkinCalls[0].headers["x-loomy-client"]).toBe("loomy-desktop/2.0.0")
+    // first-login no longer counts as activating today's daily wallet
+    expect(fake.state.firstLoginCalls).toBe(0)
     expect(fake.state.onboardingCompletes).toBe(_internal.ONBOARDING_TASKS.length)
     expect(saved.onboardingSettled).toBe(true)
   })
 
-  test("a settled account skips the newbie-task scan entirely", async () => {
+  test("an already-claimed day is done and never posts another check-in", async () => {
+    fake.state.checkinStatus = "claimed"
+    saved = { type: "oauth", access: fake.state.session, expires: 0, onboardingSettled: true }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBeUndefined()
+    expect(result.message).toContain("今日已领取")
+    expect(fake.state.summaryReads).toBe(1)
+    expect(fake.state.checkinCalls).toHaveLength(0)
+    expect(fake.state.firstLoginCalls).toBe(0)
+  })
+
+  test("inactive and unknown states do not blind-fire the grant", async () => {
+    for (const [status, outcome] of [["inactive", "inactive"], ["pending", "ineligible"]]) {
+      fake.state.checkinStatus = status
+      const result = await plugin.auth.checkin(getAuth)
+      expect(result.outcome).toBe(outcome)
+    }
+    expect(fake.state.checkinCalls).toHaveLength(0)
+  })
+
+  test("a changed business date is read again and submitted at most once more", async () => {
+    fake.state.dateChangeOnce = true
     saved = { type: "oauth", access: fake.state.session, expires: 0, onboardingSettled: true }
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(5000)
+    expect(fake.state.checkinCalls).toHaveLength(2)
+    expect(fake.state.summaryReads).toBe(3)  })
+
+  test("verification and rejection are explicit, not a claimed success", async () => {
+    for (const [code, outcome] of [["FREE_REWARD_VERIFICATION_REQUIRED", "captcha"], ["FREE_REWARD_REJECTED", "ineligible"]]) {
+      fake.state.checkinError = code
+      const result = await plugin.auth.checkin(getAuth)
+      expect(result.outcome).toBe(outcome)
+      expect(result.message).toContain(code === "FREE_REWARD_VERIFICATION_REQUIRED" ? "验证" : "领取")
+      expect(fake.state.firstLoginCalls).toBe(0)
+      fake.state.checkinError = null
+    }
+    expect(fake.state.checkinCalls).toHaveLength(2)
+  })
+
+  test("a workspace sign-in expiry code asks for a new sign-in", async () => {
+    fake.state.checkinError = "TOKEN_EXPIRED"
+    await expect(plugin.auth.checkin(getAuth)).rejects.toThrow(/失效/)
+    expect(fake.state.firstLoginCalls).toBe(0)
+  })
+
+  test("an unsuccessful workspace envelope is failed, not claimed", async () => {
+    fake.state.checkinError = "UPSTREAM_BUSY"
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("UPSTREAM_BUSY")
+    expect(saved.onboardingSettled).toBeUndefined()
+  })
+
+  test("a settled account skips the newbie-task scan entirely", async () => {
+    fake.state.checkinStatus = "claimed"
+    saved = { type: "oauth", access: fake.state.session, expires: 0, onboardingSettled: true }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
     expect(result.credit).toBeUndefined()
     expect(fake.state.onboardingQueries).toBe(0)
     expect(fake.state.onboardingCompletes).toBe(0)
-    expect(fake.state.firstLoginCalls).toBe(1)
+    expect(fake.state.firstLoginCalls).toBe(0)
   })
 
   test("a partly-done table claims only the missing keys", async () => {
@@ -348,7 +513,7 @@ describe("checkin", () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
     expect(fake.state.onboardingCompletes).toBe(_internal.ONBOARDING_TASKS.length - 2)
-    expect(result.credit).toBe(_internal.ONBOARDING_TOTAL - 1500)
+    expect(result.credit).toBe(5000 + _internal.ONBOARDING_TOTAL - 1500)
     expect(saved.onboardingSettled).toBe(true)
   })
 
@@ -376,10 +541,30 @@ describe("checkin", () => {
 })
 
 describe("models", () => {
+  test("stale video ids this provider knows are removed; host-defined models are left alone", async () => {
+    const p = {
+      models: {
+        "seedance-2-0": { name: "Old Seedance" },
+        "future-video-model": { name: "Listed Video" },
+        "other-video": { modalities: { input: ["text"], output: ["video"] } },
+        "old-chat": { name: "Old chat" },
+      },
+    }
+    const list = await plugin.provider.models(p, { auth: saved })
+    // seedance-shaped and directory-identified video ids go
+    expect(list["seedance-2-0"]).toBeUndefined()
+    expect(list["future-video-model"]).toBeUndefined()
+    // an id the directory never listed is the host's own model, whatever its
+    // shape: the provider must not delete it
+    expect(list["other-video"]).toEqual({ modalities: { input: ["text"], output: ["video"] } })
+    expect(list["old-chat"]).toEqual({ name: "Old chat" })
+    expect(list["video-reader"]).toBeTruthy()
+  })
+
   test("the catalog, with rates split out of the names", async () => {
     const p = { models: {} }
     const list = await plugin.provider.models(p, { auth: saved })
-    expect(Object.keys(list)).toEqual(["spark-x", "deepseek-v4-flash", "glm-5.3-flash", "plain"])
+    expect(Object.keys(list)).toEqual(["spark-x", "deepseek-v4-flash", "glm-5.3-flash", "plain", "spark-image", "video-reader", "bounded"])
     expect(list["spark-x"].rate).toBe("x0.1")
     expect(list["spark-x"].name).toBe("Spark X2.5")
     expect(list["spark-x"].reasoning).toBe(true)
@@ -388,6 +573,24 @@ describe("models", () => {
     expect(list["glm-5.3-flash"].modalities).toEqual({ input: ["text", "image"], output: ["text"] })
     expect(list["plain"].rate).toBeUndefined()
     expect(list["plain"].name).toBe("No Suffix At All")
+    expect(list["spark-image"].modalities).toEqual({ input: ["text", "image"], output: ["text"] })
+    expect(list["video-reader"].modalities.output).toEqual(["text"])
+    expect(list.bounded.limit).toEqual({ context: 1000000, output: 131072 })
+  })
+
+  test("directory-identified video models are refused on direct chat and image calls", async () => {
+    await plugin.provider.models({ models: {} }, { auth: saved })
+    const loader = await plugin.auth.loader(getAuth)
+    for (const path of ["chat/completions", "images/generations"]) {
+      const res = await loader.fetch(`${fake.gatewayUrl}/api/v1/${path}`, {
+        method: "POST",
+        body: JSON.stringify({ model: "future-video-model", stream: false, prompt: "cat", messages: [] }),
+      })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.code).toBe("video_generation_unsupported")
+    }
+    expect(fake.state.chatCalls).toHaveLength(0)
+    expect(fake.state.imageCalls).toHaveLength(0)
   })
 })
 
