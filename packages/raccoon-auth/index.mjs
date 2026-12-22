@@ -172,7 +172,7 @@ function bindBody(deviceId) {
 // Every value below is ported from agent2api's provider crate
 // (ProvidersPlugin/Agent2Providers, providers/raccoon/client_identity.rs and
 // conversation.rs), which reverse-engineered them from the official
-// 办公小浣熊客户端 v1.1.5. Two headers matter most:
+// 办公小浣熊客户端 (now v1.2.9). Two headers matter most:
 //   * X-Client-Channel: official — declares the caller an official client
 //   * X-RACCOON-Session-ID / X-RACCOON-Turn-ID — the per-conversation ids the
 //     official desktop client sends on every completion; without them the call
@@ -182,7 +182,7 @@ const PYTHON_VERSION = "3.12.13"
 const DESKTOP_CLIENT_NAME = "@raccoon/office-desktop"
 // the official client bumps this; agent2api exposes it as an override for the
 // same reason — a mismatch should not need a rebuild
-const DESKTOP_CLIENT_VERSION = env("RACCOON_DESKTOP_VERSION", "v1.1.5")
+const DESKTOP_CLIENT_VERSION = env("RACCOON_DESKTOP_VERSION", "v1.2.9")
 const OFFICIAL_UA = `AsyncOpenAI/Python ${SDK_VERSION}`
 
 // the web identity is still what the (one-shot) device bind speaks
@@ -756,6 +756,106 @@ async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth 
   return payload.data ?? payload
 }
 
+// ── IAM RaccoonWork 附加服务条款 ────────────────────────────────────────────
+// Only IAM-issued tokens (the desktop sign-in) see the RaccoonWork product
+// agreement. The vendor gates the product behind an explicit consent: a GET on
+// /products/work/access answers whether this account has accepted it, and a
+// POST to /products/work/agreements/confirm without a body records the consent
+// on the account's behalf (the official client does the same on first use).
+// The plugin therefore checks before its account calls (profile read, device
+// bind, check-in) and confirms when needed — NOT in the chat hot path.
+const IAM_API = "/api/iam/v1"
+const WORK_ACCESS_PATH = `${IAM_API}/products/work/access`
+const WORK_CONFIRM_PATH = `${IAM_API}/products/work/agreements/confirm`
+// the auth failures an IAM endpoint answers in the envelope (HTTP 401 or a
+// business code); they all mean "sign in again", like getJSON's 401
+const IAM_EXPIRED_CODES = new Set(["AUTH_UNAUTHORIZED", "AUTH_TOKEN_EXPIRED", "TOKEN_EXPIRED", "UNAUTHORIZED"])
+
+// the business code an IAM reply carries: `code` or `error.code`, trimmed;
+// "" when it carries neither
+function iamCode(payload) {
+  const raw = payload && typeof payload === "object" ? payload.code ?? payload.error?.code : null
+  return raw == null ? "" : String(raw).trim()
+}
+
+// is this reply a sign-in failure (401, or an auth code in the envelope)?
+function iamExpired(status, code) {
+  return status === 401 || IAM_EXPIRED_CODES.has(code)
+}
+
+// the human message an IAM reply carries: `message` or `error.message`, or
+// the fallback when it names neither
+const iamMessage = (payload, fallback = "未知错误") =>
+  String((payload && typeof payload === "object" ? payload.message ?? payload.error?.message : null) || fallback)
+
+// ensureWorkAgreement checks the RaccoonWork product agreement for an IAM
+// token and confirms it when the account has not accepted it yet. A no-op for
+// any other token (or no token). Network errors are swallowed: the check is
+// best-effort and must never block the caller; a 401/auth code says the sign-in
+// expired; a disabled account and a risk-control hit throw the same errors
+// the rest of the plugin uses (park + 风控 message); an unreadable/unknown
+// reply is ignored, as the upstream treats it.
+const WORK_AGREEMENT_FAILED = "自动确认小浣熊 RaccoonWork 附加服务条款失败："
+async function ensureWorkAgreement(token, auth = null) {
+  token = stripBearer(token)
+  if (!token || !isIamToken(token)) return
+  const headers = {
+    ...accountHeaders(token, "application/json"),
+    "Accept-Language": "zh",
+    "X-Raccoon-Language": "zh",
+  }
+  // one call's reply, parsed without throwing: the status and the envelope's
+  // own code are what the decisions below read
+  const ask = async (method, path) => {
+    const res = await fetch(`${mainOrigin()}${path}`, {
+      method,
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    })
+    const text = await res.text().catch(() => "")
+    let payload = null
+    try {
+      payload = JSON.parse(text)
+    } catch {}
+    return { res, text, payload, code: iamCode(payload) }
+  }
+  const denied = (code, authForPark, tok) => {
+    if (code === "AUTH_ACCOUNT_DISABLED") return new Error("小浣熊账号已被禁用，请联系小浣熊客服")
+    parkAccount(code, authForPark, tok)
+    return new Error(riskMessage(authForPark, tok))
+  }
+  let got
+  try {
+    got = await ask("GET", WORK_ACCESS_PATH)
+  } catch {
+    return // network down / timeout: treat as passed
+  }
+  const { res, text, payload, code } = got
+  if (iamExpired(res.status, code)) throw expired("小浣熊登录态已过期，请重新登录")
+  if (code === "AUTH_ACCOUNT_DISABLED") throw denied(code, auth, token)
+  const risk = riskControl(text, res.status, !res.ok)
+  if (risk) throw denied(risk, auth, token)
+  const ok = res.status >= 200 && res.status < 300 && code === "OK"
+  const allowed = payload && typeof payload === "object" ? payload.data?.allowed ?? payload.allowed : undefined
+  if (ok && allowed === true) return
+  const needsAgreement = (ok && allowed === false) || code === "AGREEMENT_REQUIRED" || res.status === 403
+  if (!needsAgreement) return // 404/500 and anything else: ignore, as upstream does
+
+  let confirm
+  try {
+    confirm = await ask("POST", WORK_CONFIRM_PATH)
+  } catch {
+    return // the confirm attempt itself failed in transit: best-effort
+  }
+  if (iamExpired(confirm.res.status, confirm.code)) throw expired("小浣熊登录态已过期，请重新登录")
+  if (confirm.code === "AUTH_ACCOUNT_DISABLED") throw denied(confirm.code, auth, token)
+  const risk2 = riskControl(confirm.text, confirm.res.status, !confirm.res.ok)
+  if (risk2) throw denied(risk2, auth, token)
+  const confirmed = confirm.res.status >= 200 && confirm.res.status < 300 && confirm.code === "OK"
+  if (confirmed) return
+  throw new Error(WORK_AGREEMENT_FAILED + iamMessage(confirm.payload))
+}
+
 // one renewal of the token pair: POST {authBase}/refresh with the refresh
 // token. The reply's data.access_token (any Bearer prefix stripped) is the
 // new access token, and an empty data.refresh_token keeps the old one
@@ -877,8 +977,11 @@ async function exchangeWebCode(code) {
 // to the sub fallback and the account list showed no name). One user_info read
 // with the fresh token fills them in; it is best-effort — a failure leaves the
 // sign-in as good as it was without the fields.
-async function fetchProfile(token) {
+async function fetchProfile(token, auth = null) {
   try {
+    // the IAM product agreement is checked first (a no-op for non-IAM
+    // tokens); like the profile read, a failure here must not fail the sign-in
+    await ensureWorkAgreement(token, auth)
     const res = await fetch(`${mainOrigin()}${EP_USER_INFO}`, {
       headers: accountHeaders(token, "application/json"),
       signal: AbortSignal.timeout(15_000),
@@ -898,7 +1001,10 @@ async function fetchProfile(token) {
 
 // the vendor's /model_catalog: { code, data: { categories: [{ models }] } },
 // each entry named by `name` (its model id); the first of a name wins
-// (agent2api parse_catalog)
+// (agent2api parse_catalog). Every entry carries its thinking metadata
+// alongside the magpie model config: the config alone must not leak the
+// internal `raccoonThinking` block into p.models, but the capability lookup
+// (3.3) still needs it for the account's catalog.
 function parseCatalog(payload) {
   const data = payload && typeof payload.data === "object" && payload.data !== null ? payload.data : payload
   const categories = Array.isArray(data?.categories) ? data.categories : []
@@ -909,7 +1015,7 @@ function parseCatalog(payload) {
       const id = String(entry?.name ?? entry?.model_name ?? "").trim()
       if (!id || seen.has(id)) continue
       seen.add(id)
-      out.push(catalogModel(id, entry))
+      out.push({ ...catalogModel(id, entry), thinking: catalogThinking(entry) })
     }
   }
   return out
@@ -917,8 +1023,9 @@ function parseCatalog(payload) {
 
 // one catalog entry as magpie lists a model (agent2api normalize_catalog_entry
 // + listing_entry: display_name wins, else the codename in `description` when
-// short enough; window sizes live at the top or in `params`; the catalog says
-// nothing about thinking, so every model is listed as able to)
+// short enough; window sizes live at the top or in `params`). Returns
+// { id, config }; thinking metadata lives on the catalog cache entry instead
+// (see parseCatalog / catalogThinking) and never in the magpie config.
 function catalogModel(id, entry) {
   const codename = String(entry?.description ?? "").trim()
   const display = String(entry?.display_name ?? "").trim()
@@ -941,21 +1048,453 @@ function catalogModel(id, entry) {
   const limit = {}
   if (context != null) limit.context = context
   if (output != null) limit.output = output
-  const config = { name, reasoning: true }
+  const config = { name }
+  if (resolveReasoning(id, entry, catalogThinking(entry))) config.reasoning = true
   if (Object.keys(limit).length) config.limit = limit
   if (image) config.modalities = { input: ["text", "image"], output: ["text"] }
   if (rate) config.rate = rate
   return { id, config }
 }
 
-// the static list the client ships (agent2api FALLBACK_MODELS), for before
-// the catalog answers
-const FALLBACK_MODELS = {
-  "raccoon-8c4485": { name: "Raccoon-Work", limit: { context: 1_000_000, output: 100_000 }, modalities: { input: ["text", "image"], output: ["text"] }, rate: "x1" },
-  "raccoon-19b265": { name: "Raccoon-Work-260817-A", limit: { context: 1_000_000, output: 100_000 }, rate: "x1" },
-  "raccoon-405a1c": { name: "Raccoon-Work-260817-B", limit: { context: 1_000_000, output: 100_000 }, rate: "x1" },
-  "raccoon-chat-ml-5-5": { name: "Raccoon Chat (默认)", reasoning: true, limit: { context: 180_000, output: 80_000 } },
-  "sn-sensenova-6-8-flash-lite": { name: "SenseNova 6.8 Flash Lite", reasoning: true, limit: { context: 256_000, output: 63_999 }, rate: "x0.5" },
+// the static list the client ships (agent2api 2026-12-08 FALLBACK_MODELS), for
+// before the catalog answers. Each entry carries its normalised thinking
+// metadata as `raccoonThinking` (config() strips it before the model reaches
+// magpie's provider config).
+function thinkingLevels(ranks, canDisable) {
+  const names = { 1: ["level_1", "Minimal"], 2: ["level_2", "Low"], 3: ["level_3", "Medium"], 4: ["level_4", "High"], 5: ["level_5", "Max"] }
+  const levels = ranks.map((r) => ({ value: names[r][0], label: names[r][1] }))
+  return { managed: true, supported: true, canDisable, defaultLevel: canDisable ? "off" : "level_1", levels }
+}
+
+const FALLBACK_LIST = [
+  ["raccoon-090dd3", "Raccoon-Work", 1_000_000, 100_000, true, "x1", false, [1, 2, 3, 4, 5]],
+  ["raccoon-19b265", "Raccoon-Work-260817-A", 1_000_000, 100_000, false, "x1", false, [1, 2, 3, 4, 5]],
+  ["raccoon-405a1c", "Raccoon-Work-260817-B", 1_000_000, 100_000, false, "x1", false, [1, 2, 3, 4, 5]],
+  ["sn-sensenova-6-8-flash", "SenseNova-6.8-Flash", 256_000, 63_999, true, "x0.5", false, [1, 2, 3, 4, 5]],
+  ["sn-sensenova-6-8-flash-lite", "SenseNova-6.8-Flash-Lite", 256_000, 63_999, true, "x0.5", true, [1, 2, 4, 5]],
+  ["sn-qwen4-max", "Qwen4-Max", 256_000, 63_999, true, "x0.75", true, [1, 3, 5]],
+  ["sn-glm-5-3", "GLM-5-3", 1_000_000, 100_000, false, "x0.75", false, [1, 3, 5]],
+  ["sn-kimi-k3-1-pro", "Kimi-K3-1-Pro", 1_000_000, 100_000, true, "x1", false, [1, 3, 5]],
+  ["sn-glm-5-3-flash", "GLM-5-3-Flash", 1_000_000, 100_000, true, "x0.2", false, [1, 3, 5]],
+  ["sn-deepseek-v4-1-flash-1017", "DeepSeek-V4.1-Flash-1017", 1_000_000, 100_000, true, "x0.25", true, [1, 3, 5]],
+]
+const FALLBACK_MODELS = {}
+for (const [id, name, context, output, vision, rate, canDisable, ranks] of FALLBACK_LIST) {
+  const m = { name, reasoning: true, limit: { context, output }, rate, raccoonThinking: thinkingLevels(ranks, canDisable) }
+  if (vision) m.modalities = { input: ["text", "image"], output: ["text"] }
+  if (id === "sn-glm-5-3") m.tool_call = true
+  FALLBACK_MODELS[id] = m
+}
+
+// magpie's provider models carry model configs only: the internal
+// raccoonThinking block is stripped (a fallback model without it — one the
+// caller supplied — is passed through as is)
+function providerModelConfig(config) {
+  if (!config || typeof config !== "object" || !("raccoonThinking" in config)) return config
+  const { raccoonThinking: _internal, ...rest } = config
+  return rest
+}
+function registerProviderModels(models) {
+  const stripped = new Set()
+  for (const id of Object.keys(models)) {
+    const cfg = models[id]
+    if (cfg && typeof cfg === "object" && "raccoonThinking" in cfg) {
+      models[id] = providerModelConfig(cfg)
+      stripped.add(id)
+    }
+  }
+  return { models, stripped }
+}
+
+// ── thinking levels (raccoon_thinking_level) ────────────────────────────────
+// The vendor's 1.2.9+ catalog declares, per model under params.raccoon_thinking,
+// which thinking levels it offers (managed models take a top-level
+// `raccoon_thinking_level`: off / level_1..level_5). Requests still arrive with
+// magpie's native effort fields; this block turns any of them into the one
+// level the gateway accepts (or rejects the request locally with a 400).
+// Behaviour ported from agent2api wasm/raccoon/src/reasoning.rs.
+
+const LEVEL_NAMES = ["level_1", "level_2", "level_3", "level_4", "level_5"]
+const EFFORT_RANK = { fast: 1, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 5, ultra: 5 }
+// the ranked efforts a legacy low_high model recognises
+const RANKED_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"]
+// the 400 texts the gateway's own validation answers with (kept verbatim so
+// the client sees the same message the official client does)
+const ERR_BODY_OBJECT = "小浣熊请求体必须是JSON对象"
+const ERR_EXTRA_OBJECT = "小浣熊extra_body必须是JSON对象"
+const ERR_DIRECT_STRING = "小浣熊 raccoon_thinking_level 必须是字符串。"
+const ERR_DIRECT_VALUE = "小浣熊不支持该 raccoon_thinking_level。可用值：off、level_1 到 level_5。"
+const ERR_EFFORT_VALUE =
+  "小浣熊此模型不支持该思考档位。可用档位：minimal、low、medium、high、xhigh、max、ultra、level_1..level_5；关闭请用 off 或 none。"
+const ERR_CONFLICT_LEVEL = "小浣熊请求指定了不同的思考档位，请只保留一个。"
+const ERR_CONFLICT_SWITCH = "小浣熊请求中的思考开关相互冲突。"
+const ERR_CONFLICT_MODE = "小浣熊请求中的思考开关与档位冲突。"
+const ERR_MISSING_MODEL = "小浣熊请求缺少模型名"
+
+const badRequest = (message) => Object.assign(new Error(message), { status: 400 })
+
+// a level token (`level_1`..`level_5`, `level-` also accepted, case
+// insensitive) → its rank 1..5, else null
+function parseLevelRank(raw) {
+  if (typeof raw !== "string") return null
+  const text = raw.trim().toLowerCase()
+  const m = /^level[-_](\d+)$/.exec(text)
+  if (!m) return null
+  const n = Number(m[1])
+  return n >= 1 && n <= 5 ? n : null
+}
+const levelName = (rank) => LEVEL_NAMES[Math.max(1, Math.min(5, rank)) - 1]
+const isOffWord = (text) => {
+  const t = String(text).trim().toLowerCase()
+  return t === "off" || t === "none"
+}
+const effortTargetRank = (text) => EFFORT_RANK[String(text).trim().toLowerCase()] ?? null
+
+// the model id as the capability lookup compares it: the segment after the
+// last `/`, trimmed and lowercased
+function bareModel(model) {
+  const text = String(model ?? "")
+  const seg = text.split("/").pop() ?? text
+  return seg.trim().toLowerCase()
+}
+// a model id without its trailing `-p` (the Pro variant shares the family)
+const stripProSuffix = (bare) => (bare.endsWith("-p") ? bare.slice(0, -2) : bare)
+
+// the pre-managed thinking protocol of each model family, judged on the base
+// bare id (spec §3.3). "" when the model has no known family.
+function legacyFamily(model) {
+  const base = stripProSuffix(bareModel(model))
+  const startsWithAny = (prefixes) => prefixes.some((p) => base.startsWith(p))
+  if (base === "sn-deepseek-v4-1-flash-1017") return "named_effort"
+  if (startsWithAny(["sn-deepseek-", "deepseek-", "sn-doubao-", "doubao-"])) return "thinking"
+  if (startsWithAny(["sn-glm-5-3", "sn-kimi-k3"])) return "low_high"
+  if (startsWithAny(["sn-sensenova-", "sn-qwen4-", "raccoon-"])) return "effort"
+  return ""
+}
+
+// normalise one `params.raccoon_thinking` (or already-normalised
+// `raccoonThinking`) block; null when it is malformed — the caller then
+// treats the model as carrying no metadata
+function parseThinkingMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const obj = raw
+  let managed = true
+  if (obj.managed !== undefined) {
+    if (typeof obj.managed !== "boolean") return null
+    managed = obj.managed
+  }
+  if (typeof obj.supported !== "boolean") return null
+  const canRaw = obj.can_disable !== undefined ? obj.can_disable : obj.canDisable
+  if (typeof canRaw !== "boolean") return null
+  const canDisable = canRaw
+  const levelsRaw = obj.display_levels !== undefined ? obj.display_levels : obj.levels
+  if (!Array.isArray(levelsRaw)) return null
+  const defaultRaw = obj.default_level !== undefined ? obj.default_level : obj.defaultLevel
+  let defaultLevel = null
+  if (defaultRaw !== undefined && defaultRaw !== null) {
+    if (typeof defaultRaw !== "string") return null
+    const text = defaultRaw.trim()
+    if (text.toLowerCase() === "off") defaultLevel = "off"
+    else {
+      const rank = parseLevelRank(text)
+      if (rank == null) return null
+      defaultLevel = levelName(rank)
+    }
+  }
+  if (!managed) {
+    if (obj.supported || canDisable || levelsRaw.length || defaultLevel !== null) return null
+    return { managed: false, supported: false, canDisable: false, levels: [] }
+  }
+  if (!obj.supported) {
+    if (!canDisable || levelsRaw.length || (defaultLevel !== null && defaultLevel !== "off")) return null
+    return { managed: true, supported: false, canDisable: true, defaultLevel: "off", levels: [] }
+  }
+  const levels = []
+  let lastRank = 0
+  for (const item of levelsRaw) {
+    if (!item || typeof item !== "object") return null
+    const rank = parseLevelRank(item.value)
+    if (rank == null) return null
+    const label = typeof item.label === "string" ? item.label.trim() : ""
+    if (!label) return null
+    if (rank <= lastRank) return null
+    lastRank = rank
+    levels.push({ value: levelName(rank), label })
+  }
+  if (!levels.length) return null
+  const out = { managed: true, supported: true, canDisable, levels }
+  if (defaultLevel !== null) out.defaultLevel = defaultLevel
+  return out
+}
+
+// the normalised thinking metadata of one catalog entry (params.raccoon_thinking
+// is the raw catalog field; raccoonThinking is the normalised form the fallback
+// table and an already-normalised cache carry); null when absent or invalid
+function catalogThinking(entry) {
+  const params = entry?.params
+  if (params && typeof params === "object") {
+    const meta = parseThinkingMeta(params.raccoon_thinking)
+    if (meta) return meta
+  }
+  return parseThinkingMeta(entry?.raccoonThinking)
+}
+
+// the magpie `reasoning` flag of one catalog entry: explicit per-entry flags
+// first, then the normalised thinking metadata, then the legacy family
+function resolveReasoning(id, entry, thinking) {
+  const flag = entry?.supports_reasoning !== undefined ? entry.supports_reasoning : entry?.supportThinking
+  if (typeof flag === "boolean") return flag
+  if (thinking) return thinking.supported
+  return legacyFamily(id) !== ""
+}
+
+// the thinking metadata entries of the account's current catalog cache
+// (from an earlier models() call, or the fallback table's own id matching)
+let catalogThinkingProvider = () => null
+
+// capability(model, includeAccount): the normalised thinking metadata of a
+// model, looked up in the account's catalog cache (includeAccount) then in the
+// FALLBACK_MODELS table — exact bare id first, then the base id with `-p`
+// stripped. null when the model is not known.
+function capability(model, includeAccount = true) {
+  const wanted = bareModel(model)
+  if (!wanted) return null
+  const wantedBase = stripProSuffix(wanted)
+  const find = (entries) => {
+    let loose = null
+    for (const entry of entries) {
+      const meta = entry.thinking ?? null
+      if (!meta) continue
+      const eb = bareModel(entry.id)
+      if (eb === wanted) return meta
+      if (!loose && stripProSuffix(eb) === wantedBase) loose = meta
+    }
+    return loose
+  }
+  if (includeAccount) {
+    const account = catalogThinkingProvider()
+    if (account) {
+      const hit = find(account)
+      if (hit) return hit
+    }
+  }
+  const fallback = Object.keys(FALLBACK_MODELS).map((id) => ({ id, thinking: FALLBACK_MODELS[id].raccoonThinking ?? null }))
+  return find(fallback)
+}
+
+// pick the level a raw effort rank maps to on a model with these levels: the
+// first level whose rank is >= target, else the last one; the plain level_N
+// when the model declares no levels
+function pickLevelForRank(target, cap) {
+  if (cap && cap.levels && cap.levels.length) {
+    for (const item of cap.levels) {
+      const rank = parseLevelRank(item.value)
+      if (rank != null && rank >= target) return item.value
+    }
+    return cap.levels[cap.levels.length - 1].value
+  }
+  return levelName(target)
+}
+
+// a positive thinking token (`low`, `high`, `level_3`, or a model's own level
+// label) → its canonical level value, else null
+function resolvePositive(input, cap) {
+  const text = String(input).trim()
+  if (!text) return null
+  const rank = parseLevelRank(text)
+  if (rank != null) return levelName(rank)
+  if (cap && cap.levels) {
+    const found = cap.levels.find((item) => item.label.toLowerCase() === text.toLowerCase())
+    if (found) return found.value
+  }
+  const target = effortTargetRank(text)
+  return target != null ? pickLevelForRank(target, cap) : null
+}
+
+// a parsed thinking control: { kind: "off" } or { kind: "level", level }
+const OFF = { kind: "off" }
+const levelOf = (level) => ({ kind: "level", level })
+const sameThinking = (a, b) => a && b && a.kind === b.kind && (a.kind === "off" || a.level === b.level)
+
+function parseDirectLevel(raw) {
+  if (typeof raw !== "string") throw badRequest(ERR_DIRECT_STRING)
+  const text = raw.trim()
+  if (text.toLowerCase() === "off") return OFF
+  const rank = parseLevelRank(text)
+  if (rank != null) return levelOf(levelName(rank))
+  throw badRequest(ERR_DIRECT_VALUE)
+}
+
+function parseEffortValue(raw, cap) {
+  if (typeof raw !== "string") throw badRequest(ERR_EFFORT_VALUE)
+  const text = raw.trim()
+  if (isOffWord(text)) return OFF
+  const resolved = resolvePositive(text, cap)
+  if (resolved == null) throw badRequest(ERR_EFFORT_VALUE)
+  return levelOf(resolved)
+}
+
+// remove `key` from the object and return it (undefined when absent)
+function takeKey(obj, key) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined
+  if (!(key in obj)) return undefined
+  const value = obj[key]
+  delete obj[key]
+  return value
+}
+
+// one container's thinking switch: `thinking` ({type: enabled|disabled}) and
+// `enable_thinking` (boolean). Malformed values (non-object / non-boolean) are
+// ignored; two contradictory answers in the same container are a 400.
+function parseSwitch(thinkingVal, enableVal) {
+  let mode
+  const merge = (next) => {
+    if (mode !== undefined && mode !== next) throw badRequest(ERR_CONFLICT_SWITCH)
+    mode = next
+  }
+  const kind = thinkingVal && typeof thinkingVal === "object" ? thinkingVal.type : undefined
+  if (typeof kind === "string") {
+    if (kind.toLowerCase() === "enabled") merge(true)
+    else if (kind.toLowerCase() === "disabled") merge(false)
+  }
+  if (typeof enableVal === "boolean") merge(enableVal)
+  return mode
+}
+
+function resolveFinalLevel(direct, effort, switchMode, cap) {
+  const notSupported = cap != null && cap.supported === false
+  if (direct) {
+    if (direct.kind === "off") return cap && !cap.canDisable ? "level_1" : "off"
+    return notSupported ? null : direct.level
+  }
+  if (effort) {
+    if (effort.kind === "off") return cap ? (cap.canDisable ? "off" : "level_1") : null
+    return notSupported ? null : effort.level
+  }
+  if (switchMode !== undefined) {
+    if (switchMode) return notSupported ? null : pickLevelForRank(3, cap)
+    return cap ? (cap.canDisable ? "off" : "level_1") : null
+  }
+  return null
+}
+
+// the managed path: raccoon_thinking_level (off / level_N) plus every native
+// effort/switch field cleaned out of the body
+function normalizeManaged(fields, cap) {
+  let direct = null
+  for (const raw of [takeKey(fields, "raccoon_thinking_level"), takeKey(fields.extra_body, "raccoon_thinking_level")]) {
+    if (raw === undefined || raw === null) continue
+    const parsed = parseDirectLevel(raw)
+    if (direct && !sameThinking(direct, parsed)) throw badRequest(ERR_CONFLICT_LEVEL)
+    direct = parsed
+  }
+
+  const effortInputs = []
+  for (const key of ["reasoning_effort", "reasoningEffort"]) {
+    const top = takeKey(fields, key)
+    if (top !== undefined && top !== null) effortInputs.push(top)
+    const extra = takeKey(fields.extra_body, key)
+    if (extra !== undefined && extra !== null) effortInputs.push(extra)
+  }
+  for (const key of ["reasoning"]) {
+    for (const holder of [fields, fields.extra_body]) {
+      if (!holder || typeof holder !== "object" || Array.isArray(holder)) continue
+      if (!(key in holder)) continue
+      const val = holder[key]
+      if (val === undefined || val === null) continue
+      if (typeof val === "string") effortInputs.push(val)
+      else if (typeof val === "object" && !Array.isArray(val) && typeof val.effort === "string") effortInputs.push(val.effort)
+    }
+  }
+  // a `reasoning` carrying the effort (string or object) is a native thinking
+  // control: removed after its effort was read, from the top level and from
+  // extra_body alike (upstream take_extra removes it wherever it sits)
+  if (typeof fields.reasoning === "string" || (fields.reasoning && typeof fields.reasoning === "object" && !Array.isArray(fields.reasoning)))
+    delete fields.reasoning
+  if (fields.extra_body && typeof fields.extra_body === "object" && !Array.isArray(fields.extra_body))
+    delete fields.extra_body.reasoning
+
+  let effort = null
+  for (const raw of effortInputs) {
+    const parsed = parseEffortValue(raw, cap)
+    if (effort && !sameThinking(effort, parsed)) throw badRequest(ERR_CONFLICT_LEVEL)
+    effort = parsed
+  }
+
+  const topThinking = takeKey(fields, "thinking")
+  const extraThinking = takeKey(fields.extra_body, "thinking")
+  const topEnable = takeKey(fields, "enable_thinking")
+  const extraEnable = takeKey(fields.extra_body, "enable_thinking")
+  let switchMode
+  for (const candidate of [parseSwitch(topThinking, topEnable), parseSwitch(extraThinking, extraEnable)]) {
+    if (candidate === undefined) continue
+    if (switchMode !== undefined && switchMode !== candidate) throw badRequest(ERR_CONFLICT_SWITCH)
+    switchMode = candidate
+  }
+
+  // an extra_body emptied by the cleanup is dropped; other keys (e.g. keep) stay
+  if (fields.extra_body && typeof fields.extra_body === "object" && !Array.isArray(fields.extra_body) && Object.keys(fields.extra_body).length === 0)
+    delete fields.extra_body
+
+  // an explicit level and an effort level of opposite directions conflict
+  if (direct && effort && direct.kind !== effort.kind) throw badRequest(ERR_CONFLICT_MODE)
+  const effective = direct ?? effort
+  if (switchMode !== undefined && effective) {
+    if ((!switchMode && effective.kind === "level") || (switchMode && effective.kind === "off"))
+      throw badRequest(ERR_CONFLICT_MODE)
+  }
+
+  const finalLevel = resolveFinalLevel(direct, effort, switchMode, cap)
+  if (finalLevel != null) fields.raccoon_thinking_level = finalLevel
+}
+
+// the legacy path (a managed:false model): keep the native fields the old
+// client spoke, with the family's own rewrite rules (spec §3.3 step 5)
+function normalizeLegacy(fields, model) {
+  if (!("reasoning_effort" in fields)) {
+    const alt = takeKey(fields, "reasoningEffort")
+    if (alt !== undefined) fields.reasoning_effort = alt
+  }
+  const family = legacyFamily(model)
+  if (family === "thinking") {
+    const extra = fields.extra_body && typeof fields.extra_body === "object" && !Array.isArray(fields.extra_body) ? fields.extra_body : null
+    const explicit = extra && extra.thinking !== undefined && extra.thinking !== null ? extra.thinking : fields.thinking !== undefined && fields.thinking !== null ? fields.thinking : undefined
+    const isOff = typeof fields.reasoning_effort === "string" && isOffWord(fields.reasoning_effort)
+    if (explicit !== undefined || isOff) {
+      if (!fields.extra_body || typeof fields.extra_body !== "object" || Array.isArray(fields.extra_body)) fields.extra_body = {}
+      fields.extra_body.thinking = explicit !== undefined ? explicit : { type: "disabled" }
+      delete fields.thinking
+      if (isOff) delete fields.reasoning_effort
+    }
+  } else if (family === "low_high") {
+    if (fields.thinking && typeof fields.thinking === "object" && fields.thinking.type === "disabled") {
+      delete fields.thinking
+      fields.reasoning_effort = "low"
+    } else if (typeof fields.reasoning_effort === "string") {
+      const text = fields.reasoning_effort.trim().toLowerCase()
+      const rank = RANKED_EFFORTS.indexOf(text)
+      if (isOffWord(text) || (rank !== -1 && rank <= 1)) fields.reasoning_effort = "low"
+      else if (rank !== -1) fields.reasoning_effort = "high"
+    }
+  }
+  // effort / named_effort: no conversion
+}
+
+// normalizeThinking(body, model): the chat body as it must reach the gateway.
+// Returns a new object; a malformed body/control throws an Error with
+// `status: 400` and the gateway's own Chinese message.
+function normalizeThinking(body, model) {
+  const cap = capability(model, true)
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest(ERR_BODY_OBJECT)
+  if (body.extra_body !== undefined && body.extra_body !== null && (typeof body.extra_body !== "object" || Array.isArray(body.extra_body)))
+    throw badRequest(ERR_EXTRA_OBJECT)
+  const out = structuredClone(body)
+  if (cap && !cap.managed) {
+    normalizeLegacy(out, model)
+    return out
+  }
+  normalizeManaged(out, cap)
+  return out
 }
 
 // ── the plugin ─────────────────────────────────────────────────────────────
@@ -984,6 +1523,9 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   const CATALOG_TTL_MS = 10 * 60e3
   let catalogCache = null
   let catalogCacheUntil = 0
+  // the thinking capability lookup (normalizeThinking) reads this instance's
+  // account catalog first, then the static fallback table
+  catalogThinkingProvider = () => catalogCache
   // a refresh token is spent once: renewals serialize, and what a renewal
   // gave is remembered by the token it spent, so a caller holding an older
   // snapshot follows it instead of spending the token again
@@ -1039,6 +1581,11 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     const deviceId = a.deviceId || deviceIdOf(token)
     let td = null
     try {
+      // the RaccoonWork product agreement is confirmed before the session
+      // probe (a no-op for non-IAM tokens). The catch below decides what
+      // surfaces: a park or an expired sign-in still throws, anything else
+      // leaves the session alone.
+      await ensureWorkAgreement(token, a)
       const res = await fetch(`${mainOrigin()}${EP_USER_INFO}`, {
         headers: accountHeaders(token, "application/json"),
         signal: AbortSignal.timeout(15_000),
@@ -1317,6 +1864,10 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     let setting = null
     let triggerError = null
     try {
+      // the RaccoonWork product agreement is confirmed before the day is read
+      // (a no-op for non-IAM tokens); an expired sign-in still throws, any
+      // other failure lands in triggerError and fails the check-in's report
+      await ensureWorkAgreement(token, a)
       // the web session's own identity: the desktop-windows headers that used
       // to ride here made one web JWT claim to be a desktop client, which is
       // itself the "abnormal call" shape the gateway flags
@@ -1496,6 +2047,19 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             } catch {
               return errorResponse(400, "a request that isn't JSON")
             }
+            // the vendor's 1.2.9+ gateway takes thinking levels as one
+            // top-level raccoon_thinking_level and filters the native fields;
+            // the body is normalised before anything else runs, and an
+            // invalid/conflicting control is refused locally (400, no request
+            // sent, nothing counted against the throttle windows)
+            if (typeof chat?.model !== "string" || !chat.model.trim())
+              return errorResponse(400, ERR_MISSING_MODEL)
+            let wire
+            try {
+              wire = JSON.stringify(normalizeThinking(chat, chat.model))
+            } catch (e) {
+              return errorResponse(e?.status ?? 400, String(e?.message ?? e))
+            }
             // both checks run before anything leaves the process: a parked or
             // over-budget account must not spend a request on a 429 it already
             // knows about. Both are keyed by the caller's own account, so a
@@ -1506,7 +2070,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             } catch {}
             if (preAuth?.type === "oauth") {
               if (adoptPark(preAuth)) return errorResponse(429, riskMessage(preAuth))
-              const admission = admitChat(preAuth, raw)
+              const admission = admitChat(preAuth, wire)
               if (!admission.ok) return errorResponse(429, admission.message)
             }
             let cred
@@ -1520,7 +2084,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             const release = await chatGate.acquire()
             let res
             try {
-              res = await ask(stripBearer(cred.access), raw, init.signal, jwtSub(cred.access))
+              res = await ask(stripBearer(cred.access), wire, init.signal, jwtSub(cred.access))
             } catch (e) {
               release()
               return errorResponse(502, e?.message ?? String(e))
@@ -1538,7 +2102,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
                   await client.auth.set({ path: { id: ID }, body: next })
                   return next
                 })
-                res = await ask(stripBearer(cred.access), raw, init.signal, jwtSub(cred.access))
+                res = await ask(stripBearer(cred.access), wire, init.signal, jwtSub(cred.access))
               } catch (e) {
                 release()
                 return errorResponse(e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502, String(e?.message ?? e))
@@ -1594,17 +2158,22 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[ID] ?? {}
+      const models = { ...FALLBACK_MODELS, ...(was.models ?? {}) }
+      for (const id of Object.keys(models)) models[id] = providerModelConfig(models[id])
       config.provider[ID] = {
         name: NAME,
         npm: "@ai-sdk/openai-compatible",
         api: llmBase(),
         ...was,
-        models: { ...FALLBACK_MODELS, ...(was.models ?? {}) },
+        models,
       }
     },
     provider: {
       id: ID,
       async models(p, { auth } = {}) {
+        // the static table carries the internal raccoonThinking block; magpie
+        // only ever sees plain model configs (strip whatever p.models came in)
+        if (p?.models) registerProviderModels(p.models)
         if (auth?.type !== "oauth" || !auth.access) return p.models
         // the catalog has a 10-minute TTL (agent2api's refresh cadence):
         // a serve from cache instead of re-pulling on every models() call
@@ -1660,7 +2229,14 @@ export const _internal = {
   RISK_CONTROL_COOLDOWN_MS,
   parseCatalog,
   catalogModel,
+  catalogThinking,
+  parseThinkingMeta,
+  resolveReasoning,
+  legacyFamily,
+  capability,
+  normalizeThinking,
   renewToken,
+  ensureWorkAgreement,
   agent2apiAccounts,
   parseCallback,
   exchangeWebCode,

@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test"
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test"
 import { Database } from "bun:sqlite"
 import { rmSync, mkdtempSync, writeFileSync } from "node:fs"
 import { randomBytes, createCipheriv } from "node:crypto"
@@ -55,12 +55,15 @@ beforeEach(async () => {
 })
 
 describe("config", () => {
-  test("lists the five fallback models", async () => {
+  test("lists the fallback models, without the internal thinking metadata", async () => {
     const cfg = {}
     await plugin.config(cfg)
     expect(cfg.provider.raccoon.name).toBe("小浣熊 Raccoon")
     expect(cfg.provider.raccoon.npm).toBe("@ai-sdk/openai-compatible")
     expect(Object.keys(cfg.provider.raccoon.models).sort()).toEqual(Object.keys(_internal.FALLBACK_MODELS).sort())
+    // raccoonThinking is internal (capability lookup); magpie must never see it
+    for (const model of Object.values(cfg.provider.raccoon.models))
+      expect(model.raccoonThinking).toBeUndefined()
   })
 })
 
@@ -297,7 +300,7 @@ describe("client identity", () => {
     // the two fields the gateway judges "official client" by
     expect(h["x-client-channel"]).toBe("official")
     expect(h["x-client-name"]).toBe("@raccoon/office-desktop")
-    expect(h["x-client-version"]).toBe("v1.1.5")
+    expect(h["x-client-version"]).toBe("v1.2.9")
     expect(h["x-client-platform"]).toMatch(/^desktop-/)
     expect(h["x-stainless-lang"]).toBe("python")
     expect(h["x-stainless-runtime"]).toBe("CPython")
@@ -1312,14 +1315,21 @@ describe("models", () => {
     expect(list["sn-test-2"].name).toBe("A codename standing in as the display name")
     expect(list["sn-test-2"].modalities).toEqual({ input: ["text", "image"], output: ["text"] })
     // the original fallback models are kept
-    expect(Object.keys(list)).toContain("raccoon-8c4485")
+    expect(Object.keys(list)).toContain("raccoon-090dd3")
+    // the internal thinking metadata never leaks into the magpie model config
+    for (const model of Object.values(list)) expect(model.raccoonThinking).toBeUndefined()
   })
 
   test("a refused catalog keeps the configured list", async () => {
     saved = { type: "oauth", access: "gone", refresh: "refresh-1", expires: Date.now() + 3600e3 }
     const p = { models: { ..._internal.FALLBACK_MODELS } }
     const list = await plugin.provider.models(p, { auth: saved })
-    expect(list).toEqual(_internal.FALLBACK_MODELS)
+    const expected = {}
+    for (const [id, cfg] of Object.entries(_internal.FALLBACK_MODELS)) {
+      const { raccoonThinking, ...rest } = cfg
+      expected[id] = rest
+    }
+    expect(list).toEqual(expected)
   })
 })
 
@@ -1333,6 +1343,520 @@ describe("usage", () => {
     expect(daily.resetsAt).toBeGreaterThan(Date.now())
     const total = usage.windows.find((w) => w.name === "可用积分")
     expect(total.display).toBe("6300 credits")
+  })
+})
+
+describe("IAM work agreement", () => {
+  // a fresh IAM token on every call (the fake's auth gate compares the bearer)
+  const iamJwt = () => {
+    const now = Date.now()
+    const payload = {
+      iss: "xiaohuanxiong.com/iam",
+      sub: "u1",
+      iat: Math.floor(now / 1000),
+      exp: Math.floor((now + 30 * 86_400_000) / 1000),
+    }
+    return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.x`
+  }
+  const iamAccount = (access) => ({
+    type: "oauth",
+    access,
+    refresh: "refresh-1",
+    expires: _internal.jwtEnd(access),
+    accountId: "Tester",
+    userId: "u1",
+    name: "Tester",
+    deviceBound: true,
+    deviceId: _internal.deriveDeviceId("u1"),
+    onboardingGrants: { desktop_login_grant: 1, mobile_login_grant: 1 },
+  })
+  const settleIam = (access) => {
+    fake.state.access = access
+    saved = iamAccount(access)
+  }
+  const WORK_ACCESS = "/api/iam/v1/products/work/access"
+  const WORK_CONFIRM = "/api/iam/v1/products/work/agreements/confirm"
+  const logPaths = () => fake.state.requestLog.map((r) => r.path)
+
+  test("checkin, ensureDevice and the profile read check the agreement first, with the work identity", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    await plugin.auth.checkin(getAuth)
+    // checkin: the agreement is asked before setting_info, with the office
+    // identity plus the two language headers
+    expect(fake.state.workAccessCalls).toBe(1)
+    const h = fake.state.workAccessHeaders[0]
+    expect(h["x-client-name"]).toBe("raccoon-work")
+    expect(h["x-client-version"]).toBe("v1.2.9")
+    expect(h["accept-language"]).toBe("zh")
+    expect(h["x-raccoon-language"]).toBe("zh")
+    expect(h["authorization"]).toBe(`Bearer ${access}`)
+    const log = logPaths()
+    expect(log.indexOf(WORK_ACCESS)).toBeLessThan(log.indexOf("/api/web/office/v3/setting_info"))
+
+    // ensureDevice (a fresh plugin + an unbound session): the agreement is
+    // asked before user_info
+    fake.state.reset()
+    const deviceAccess = iamJwt()
+    fake.state.access = deviceAccess
+    saved = { ...iamAccount(deviceAccess), deviceBound: false }
+    const p2 = await RaccoonAuthPlugin({ client })
+    const loader = await p2.auth.loader(getAuth)
+    await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    const log2 = logPaths()
+    expect(log2.indexOf(WORK_ACCESS)).toBeGreaterThanOrEqual(0)
+    expect(log2.indexOf(WORK_ACCESS)).toBeLessThan(log2.indexOf("/api/web/auth/v1/user_info"))
+    expect(log2.indexOf("/api/web/auth/v1/user_info")).toBeLessThan(
+      log2.indexOf("/api/web/auth/v1/devices_current_bind"),
+    )
+  })
+
+  test("allowed:true sends no confirm", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    await plugin.auth.checkin(getAuth)
+    expect(fake.state.workAccessCalls).toBe(1)
+    expect(fake.state.workConfirmCalls).toBe(0)
+  })
+
+  test("allowed:false, AGREEMENT_REQUIRED and 403 each send exactly one bodyless confirm", async () => {
+    for (const shape of [
+      { status: 200, body: { code: "OK", data: { allowed: false } } },
+      { status: 200, body: { code: "AGREEMENT_REQUIRED", message: "请先同意条款" } },
+      { status: 403, body: { code: "FORBIDDEN", message: "forbidden" } },
+    ]) {
+      fake.state.reset()
+      _internal.resetRiskControl()
+      const access = iamJwt()
+      settleIam(access)
+      fake.state.workAccess = shape
+      await plugin.auth.checkin(getAuth)
+      expect(fake.state.workAccessCalls).toBe(1)
+      expect(fake.state.workConfirmCalls).toBe(1)
+      expect(fake.state.workConfirmBodies[0]).toBe("")
+      const h = fake.state.workConfirmHeaders[0]
+      expect(h["x-client-name"]).toBe("raccoon-work")
+      expect(h["x-client-version"]).toBe("v1.2.9")
+      expect(h["accept-language"]).toBe("zh")
+      expect(h["x-raccoon-language"]).toBe("zh")
+      // the check still came before setting_info
+      const log = logPaths()
+      expect(log.indexOf(WORK_ACCESS)).toBeLessThan(log.indexOf(WORK_CONFIRM))
+      expect(log.indexOf(WORK_CONFIRM)).toBeLessThan(log.indexOf("/api/web/office/v3/setting_info"))
+    }
+  })
+
+  test("a failed confirm surfaces the upstream message", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.workAccess = { status: 200, body: { code: "OK", data: { allowed: false } } }
+    fake.state.workConfirm = { status: 500, body: { code: "INTERNAL_ERROR", message: "上游炸了" } }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("自动确认小浣熊 RaccoonWork 附加服务条款失败：上游炸了")
+    expect(fake.state.workAccessCalls).toBe(1)
+    expect(fake.state.workConfirmCalls).toBe(1)
+  })
+
+  test("a non-IAM token never asks the IAM agreement endpoints", async () => {
+    // the default beforeEach account: an opaque (non-JWT) access token
+    await plugin.auth.checkin(getAuth)
+    expect(fake.state.workAccessCalls).toBe(0)
+    expect(fake.state.workConfirmCalls).toBe(0)
+    expect(logPaths().filter((p) => p.startsWith("/api/iam/"))).toEqual([])
+    // a JWT carrying the right sub but no /iam issuer is non-IAM too
+    const access = `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({ iss: "xiaohuanxiong.com", sub: "u1", iat: 1, exp: 9999999999 })).toString("base64url")}.x`
+    settleIam(access)
+    await plugin.auth.checkin(getAuth)
+    expect(fake.state.workAccessCalls).toBe(0)
+    expect(fake.state.workConfirmCalls).toBe(0)
+  })
+
+  test("401 on the agreement check: checkin rethrows the expired sign-in, fetchProfile returns {}", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.workAccess = { status: 401, body: { code: "AUTH_UNAUTHORIZED", message: "unauthorized" } }
+    // checkin rethrows an expired sign-in (its existing contract)
+    await expect(plugin.auth.checkin(getAuth)).rejects.toThrow(/登录态已过期/)
+    // and nothing after the agreement check went out
+    expect(fake.state.settingCalls).toBe(0)
+
+    // the profile read (best-effort inside the sign-in exchange): the IAM
+    // token there hits the same 401, and the exchange still succeeds with no
+    // name/accountId rather than failing
+    const method = plugin.auth.methods.find((m) => m.label.includes("Web sign-in"))
+    const flow = await method.authorize()
+    const state = new URL(flow.url).searchParams.get("state")
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input)
+      if (url.includes("/login_with_authorization_code")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: 0, data: { access_token: access, refresh_token: "web-refresh-1" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        )
+      }
+      return realFetch(input, init)
+    }
+    const before = fake.state.workAccessCalls
+    try {
+      const res = await flow.callback(`office-raccoon://auth/callback?code=web-code-1&state=${state}`)
+      expect(res.type).toBe("success")
+      expect(res.name).toBeUndefined()
+      expect(res.accountId).toBeUndefined()
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // fetchProfile did ask the agreement endpoint before user_info
+    expect(fake.state.workAccessCalls).toBe(before + 1)
+  })
+
+  test("AUTH_TOKEN_EXPIRED in the envelope: checkin rethrows the expired sign-in, fetchProfile returns {}", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.workAccess = { status: 200, body: { code: "AUTH_TOKEN_EXPIRED", message: "token expired" } }
+    await expect(plugin.auth.checkin(getAuth)).rejects.toThrow(/登录态已过期/)
+    expect(fake.state.settingCalls).toBe(0)
+
+    // the profile read: same envelope, the exchange still succeeds with the
+    // profile fields absent
+    const method = plugin.auth.methods.find((m) => m.label.includes("Web sign-in"))
+    const flow = await method.authorize()
+    const state = new URL(flow.url).searchParams.get("state")
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input)
+      if (url.includes("/login_with_authorization_code")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ code: 0, data: { access_token: access, refresh_token: "web-refresh-1" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        )
+      }
+      return realFetch(input, init)
+    }
+    try {
+      const res = await flow.callback(`office-raccoon://auth/callback?code=web-code-1&state=${state}`)
+      expect(res.type).toBe("success")
+      expect(res.name).toBeUndefined()
+      expect(res.accountId).toBeUndefined()
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  test("AUTH_ACCOUNT_DISABLED fails the check-in with the disabled message", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.workAccess = { status: 200, body: { code: "AUTH_ACCOUNT_DISABLED", message: "account disabled" } }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("小浣熊账号已被禁用")
+  })
+
+  test("a risk-control code on the agreement check parks the account", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.riskCode = 200109
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("200109")
+    // the account is parked: the window is keyed by the token
+    expect(_internal.parkedWindow(saved, access)).toBeTruthy()
+    // the next local call is stopped before reaching upstream
+    fake.state.riskCode = 0
+    const before = fake.state.requestCount
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(res.status).toBe(429)
+    expect(fake.state.requestCount).toBe(before)
+  })
+
+  test("a risk-control code on the confirm parks the account too", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    fake.state.workAccess = { status: 200, body: { code: "AGREEMENT_REQUIRED" } }
+    fake.state.workConfirm = { status: 429, body: { error: { code: 200109, message: "检测到异常调用或非官方客户端访问" } } }
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("failed")
+    expect(result.message).toContain("200109")
+    expect(_internal.parkedWindow(saved, access)).toBeTruthy()
+  })
+
+  test("a network failure on the agreement check passes silently", async () => {
+    const access = iamJwt()
+    settleIam(access)
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input)
+      if (url.includes(WORK_ACCESS)) return Promise.reject(new Error("network down"))
+      return realFetch(input, init)
+    }
+    try {
+      await _internal.ensureWorkAgreement(access, null)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    // and the check-in still runs
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toMatch(/claimed|done|captcha/)
+  })
+})
+
+describe("thinking levels", () => {
+  let originalModels = []
+  const LEVEL_LABELS = { 1: "Minimal", 2: "Low", 3: "Medium", 4: "High", 5: "Max" }
+  // the raw catalog shape: can_disable / display_levels / default_level
+  const levelsRaw = (ranks, canDisable) => ({
+    managed: true,
+    supported: true,
+    can_disable: canDisable,
+    display_levels: ranks.map((r) => ({ value: `level_${r}`, label: LEVEL_LABELS[r] })),
+    default_level: canDisable ? "off" : "level_1",
+  })
+  const entry = (name, thinking) => ({
+    name,
+    display_name: name,
+    description: name,
+    params: { context_window: 1000, max_tokens: 100, ...(thinking === undefined ? {} : { raccoon_thinking: thinking }) },
+  })
+  const DEEPSEEK = "sn-deepseek-v4-1-flash-1017"
+  const LITE = "sn-sensenova-6-8-flash-lite"
+  const SENSENOVA = "sn-sensenova-6-8-flash"
+  const GLM_FLASH = "sn-glm-5-3-flash"
+  const catalog = () => [
+    entry(DEEPSEEK, levelsRaw([1, 3, 5], true)),
+    entry(LITE, levelsRaw([1, 2, 4, 5], true)),
+    entry(SENSENOVA, levelsRaw([1, 2, 3, 4, 5], false)),
+    entry(GLM_FLASH, levelsRaw([1, 3, 5], false)),
+  ]
+  // load the given catalog through provider.models() so the plugin's account
+  // cache (the first source capability() reads) carries its thinking metadata
+  const useCatalog = async (models = catalog()) => {
+    fake.state.models = models
+    const p = { models: {} }
+    await plugin.provider.models(p, { auth: saved })
+    return p.models
+  }
+  const normalize = (body, model) => _internal.normalizeThinking(body, model)
+  const postChat = async (body) => {
+    const loader = await plugin.auth.loader(getAuth)
+    return loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    })
+  }
+  beforeAll(() => {
+    originalModels = [...fake.state.models]
+  })
+  afterEach(() => {
+    fake.state.models = [...originalModels]
+  })
+
+  test("catalog params.raccoon_thinking is parsed, invalid metadata is ignored", async () => {
+    const models = await useCatalog([
+      entry(DEEPSEEK, levelsRaw([1, 3, 5], true)),
+      entry(LITE, {
+        managed: true,
+        supported: true,
+        can_disable: false,
+        display_levels: [
+          { value: "level_1", label: "Minimal" },
+          { value: "level_2", label: "Low" },
+          { value: "level_4", label: "High" },
+          { value: "level_5", label: "Max" },
+        ],
+        default_level: "level_1",
+      }),
+      entry("future-model", undefined),
+      // levels not strictly increasing → the whole block is dropped
+      entry("bad-meta", {
+        supported: true,
+        can_disable: true,
+        display_levels: [
+          { value: "level_3", label: "Medium" },
+          { value: "level_1", label: "Minimal" },
+        ],
+      }),
+      entry("not-supported", { managed: true, supported: false, can_disable: true, display_levels: [], default_level: "off" }),
+    ])
+    expect(models[DEEPSEEK].reasoning).toBe(true)
+    expect(models[LITE].reasoning).toBe(true)
+    expect(models["future-model"].reasoning).toBeUndefined()
+    expect(models["bad-meta"].reasoning).toBeUndefined()
+    expect(models["not-supported"].reasoning).toBeUndefined()
+    expect(_internal.catalogThinking(entry(DEEPSEEK, levelsRaw([1, 3, 5], true)))).toEqual({
+      managed: true,
+      supported: true,
+      canDisable: true,
+      defaultLevel: "off",
+      levels: [
+        { value: "level_1", label: "Minimal" },
+        { value: "level_3", label: "Medium" },
+        { value: "level_5", label: "Max" },
+      ],
+    })
+    expect(_internal.catalogThinking(entry("not-supported", { managed: true, supported: false, can_disable: true, display_levels: [], default_level: "off" }))).toEqual({
+      managed: true,
+      supported: false,
+      canDisable: true,
+      defaultLevel: "off",
+      levels: [],
+    })
+    // malformed blocks are dropped whole
+    expect(_internal.catalogThinking({ params: { raccoon_thinking: { supported: true, can_disable: true, display_levels: [] } } })).toBeNull()
+    expect(_internal.catalogThinking({ params: { raccoon_thinking: { managed: false, supported: true, can_disable: false, display_levels: [] } } })).toBeNull()
+    expect(_internal.catalogThinking({ params: { raccoon_thinking: { supported: true, can_disable: true, display_levels: [{ value: "level_1", label: "" }] } } })).toBeNull()
+    expect(_internal.catalogThinking({ params: { raccoon_thinking: { supported: true, can_disable: true, display_levels: [{ value: "level_1", label: "A" }], default_level: "level_9" } } })).toBeNull()
+  })
+
+  test("effort maps onto each model's declared levels (3/4/5-level and -p)", async () => {
+    await useCatalog([...catalog(), entry("custom-levels", levelsRaw([1, 2, 3], true))])
+    // a catalog-only model proves the account catalog (not just the fallback
+    // table) is what the capability lookup reads
+    expect(normalize({ model: "custom-levels", reasoning_effort: "high" }, "custom-levels").raccoon_thinking_level).toBe("level_3")
+    for (const [effort, expected] of [
+      ["minimal", "level_1"],
+      ["low", "level_3"],
+      ["medium", "level_3"],
+      ["high", "level_5"],
+      ["xhigh", "level_5"],
+      ["max", "level_5"],
+      ["ultra", "level_5"],
+      ["level_2", "level_2"],
+    ])
+      expect(normalize({ model: DEEPSEEK, reasoning_effort: effort }, DEEPSEEK).raccoon_thinking_level).toBe(expected)
+    // the Pro `-p` suffix inherits the base model's mapping
+    expect(normalize({ model: `${DEEPSEEK}-p`, reasoning_effort: "high" }, `${DEEPSEEK}-p`).raccoon_thinking_level).toBe("level_5")
+    for (const [effort, expected] of [
+      ["minimal", "level_1"],
+      ["low", "level_2"],
+      ["medium", "level_4"],
+      ["high", "level_4"],
+      ["max", "level_5"],
+    ])
+      expect(normalize({ model: LITE, reasoning_effort: effort }, LITE).raccoon_thinking_level).toBe(expected)
+    for (const [effort, expected] of [
+      ["minimal", "level_1"],
+      ["low", "level_2"],
+      ["medium", "level_3"],
+      ["high", "level_4"],
+      ["max", "level_5"],
+    ])
+      expect(normalize({ model: SENSENOVA, reasoning_effort: effort }, SENSENOVA).raccoon_thinking_level).toBe(expected)
+  })
+
+  test("off and thinking switches respect can_disable and strip native fields", async () => {
+    await useCatalog()
+    expect(normalize({ reasoning_effort: "off" }, DEEPSEEK).raccoon_thinking_level).toBe("off")
+    expect(normalize({ thinking: { type: "disabled" } }, DEEPSEEK).raccoon_thinking_level).toBe("off")
+    expect(normalize({ thinking: { type: "enabled" } }, DEEPSEEK).raccoon_thinking_level).toBe("level_3")
+    expect(normalize({ enable_thinking: true }, DEEPSEEK).raccoon_thinking_level).toBe("level_3")
+    // GLM-Flash cannot disable: off clamps to level_1
+    expect(normalize({ reasoning_effort: "none" }, GLM_FLASH).raccoon_thinking_level).toBe("level_1")
+    expect(normalize({ raccoon_thinking_level: "off" }, GLM_FLASH).raccoon_thinking_level).toBe("level_1")
+    const out = normalize({ reasoning_effort: "high", thinking: { type: "enabled" } }, DEEPSEEK)
+    expect(out.reasoning_effort).toBeUndefined()
+    expect(out.thinking).toBeUndefined()
+  })
+
+  test("extra_body keeps non-thinking keys and drops native thinking controls", async () => {
+    await useCatalog()
+    expect(normalize({ extra_body: { thinking: { type: "enabled" }, reasoningEffort: "Max", keep: 1 } }, DEEPSEEK)).toEqual({
+      raccoon_thinking_level: "level_5",
+      extra_body: { keep: 1 },
+    })
+    expect(normalize({ extra_body: { reasoning: { effort: "high" }, keep: 1 } }, DEEPSEEK)).toEqual({
+      raccoon_thinking_level: "level_5",
+      extra_body: { keep: 1 },
+    })
+  })
+
+  test("an unknown model maps positive efforts by rank and omits off", async () => {
+    await useCatalog()
+    expect(normalize({ reasoning_effort: "high" }, "future-model").raccoon_thinking_level).toBe("level_4")
+    expect(normalize({ reasoning_effort: "off" }, "future-model").raccoon_thinking_level).toBeUndefined()
+  })
+
+  test("invalid or conflicting controls are refused locally with 400 and no upstream call", async () => {
+    await useCatalog()
+    const before = fake.state.requestCount
+    const cases = [
+      [{ model: DEEPSEEK, reasoning_effort: "unknown" }, /不支持该思考档位/],
+      [{ model: DEEPSEEK, raccoon_thinking_level: "level_9" }, /不支持该 raccoon_thinking_level/],
+      [{ model: DEEPSEEK, raccoon_thinking_level: 2 }, /必须是字符串/],
+      [{ model: DEEPSEEK, extra_body: { reasoning_effort: 2 } }, /不支持该思考档位/],
+      [{ model: DEEPSEEK, reasoning_effort: "max", reasoningEffort: "minimal" }, /不同的思考档位/],
+      [{ model: DEEPSEEK, reasoning_effort: "off", thinking: { type: "enabled" } }, /思考开关与档位冲突/],
+      [{ model: DEEPSEEK, raccoon_thinking_level: "off", reasoning_effort: "high" }, /思考开关与档位冲突/],
+      [{ model: DEEPSEEK, thinking: { type: "enabled" }, enable_thinking: false }, /思考开关相互冲突/],
+      [{ model: DEEPSEEK, enable_thinking: true, extra_body: { thinking: { type: "disabled" } } }, /思考开关相互冲突/],
+      [{ model: DEEPSEEK, extra_body: "not-an-object" }, /extra_body必须是JSON对象/],
+      [{ messages: [] }, /缺少模型名/],
+    ]
+    for (const [body, re] of cases) {
+      const res = await postChat(body)
+      expect(res.status).toBe(400)
+      const payload = await res.json()
+      expect(String(payload?.error?.message ?? "")).toMatch(re)
+    }
+    expect(fake.state.requestCount).toBe(before)
+    expect(fake.state.chatCalls).toHaveLength(0)
+  })
+
+  test("an explicit raccoon_thinking_level is preserved as given", async () => {
+    await useCatalog()
+    expect(normalize({ raccoon_thinking_level: "level_2" }, DEEPSEEK)).toEqual({ raccoon_thinking_level: "level_2" })
+    const res = await postChat({ model: DEEPSEEK, raccoon_thinking_level: "level_2", stream: false, messages: [] })
+    expect(res.status).toBe(200)
+    expect(fake.state.chatCalls[0].body.raccoon_thinking_level).toBe("level_2")
+  })
+
+  test("a managed:false model keeps the legacy native path", async () => {
+    const unmanaged = { managed: false, supported: false, can_disable: false, display_levels: [] }
+    const THINKING = "sn-deepseek-chat"
+    await useCatalog([entry(THINKING, unmanaged), entry(GLM_FLASH, unmanaged), entry(DEEPSEEK, unmanaged)])
+    // thinking family: off -> extra_body.thinking disabled, reasoning_effort removed
+    const off = normalize({ reasoning_effort: "off" }, THINKING)
+    expect(off.extra_body).toEqual({ thinking: { type: "disabled" } })
+    expect(off.reasoning_effort).toBeUndefined()
+    expect(off.raccoon_thinking_level).toBeUndefined()
+    const disabled = normalize({ thinking: { type: "disabled" } }, THINKING)
+    expect(disabled.extra_body).toEqual({ thinking: { type: "disabled" } })
+    expect(disabled.thinking).toBeUndefined()
+    // low_high family: thinking disabled -> reasoning_effort low; minimal folds low, high stays high
+    expect(normalize({ thinking: { type: "disabled" } }, GLM_FLASH)).toEqual({ reasoning_effort: "low" })
+    expect(normalize({ reasoning_effort: "minimal" }, GLM_FLASH)).toEqual({ reasoning_effort: "low" })
+    expect(normalize({ reasoning_effort: "high" }, GLM_FLASH)).toEqual({ reasoning_effort: "high" })
+    // named_effort / effort families are left untouched
+    expect(normalize({ reasoning_effort: "high" }, DEEPSEEK)).toEqual({ reasoning_effort: "high" })
+  })
+
+  test("chat requests reach the upstream with raccoon_thinking_level and native fields stripped", async () => {
+    await useCatalog()
+    const res = await postChat({
+      model: DEEPSEEK,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+      reasoning_effort: "high",
+      extra_body: { thinking: { type: "enabled" }, keep: 1 },
+    })
+    expect(res.status).toBe(200)
+    const answer = await res.json()
+    expect(answer.model).toBe(DEEPSEEK)
+    const body = fake.state.chatCalls[0].body
+    expect(body.raccoon_thinking_level).toBe("level_5")
+    expect(body.reasoning_effort).toBeUndefined()
+    expect(body.extra_body).toEqual({ keep: 1 })
   })
 })
 

@@ -47,6 +47,19 @@ export function fakeRaccoon() {
     spentCodes: new Set(),
     // when >= 400, user_info fails (the sign-in's profile read is best-effort)
     user_infoStatus: 200,
+    // the IAM RaccoonWork product agreement: GET access answers whether this
+    // account accepted it; POST confirm records the consent. Both recorded so
+    // a test can see the check happened (and that the confirm stayed bodyless)
+    workAccess: { status: 200, body: { code: "OK", data: { allowed: true } } },
+    workAccessCalls: 0,
+    workAccessHeaders: [],
+    workConfirm: { status: 200, body: { code: "OK" } },
+    workConfirmCalls: 0,
+    workConfirmHeaders: [],
+    workConfirmBodies: [],
+    // every route the plugin asked, in order ({ path, method }): lets a test
+    // assert that the agreement check went out before the call that follows it
+    requestLog: [],
     grantedFirstLogin: new Set(),
     grantCalls: 0,
     models: [
@@ -79,6 +92,14 @@ export function fakeRaccoon() {
       state.webCode = "web-code-1"
       state.spentCodes = new Set()
       state.user_infoStatus = 200
+      state.workAccess = { status: 200, body: { code: "OK", data: { allowed: true } } }
+      state.workAccessCalls = 0
+      state.workAccessHeaders = []
+      state.workConfirm = { status: 200, body: { code: "OK" } }
+      state.workConfirmCalls = 0
+      state.workConfirmHeaders = []
+      state.workConfirmBodies = []
+      state.requestLog = []
       state.grantedFirstLogin = new Set()
       state.grantCalls = 0
     },
@@ -88,6 +109,7 @@ export function fakeRaccoon() {
     async fetch(req) {
       state.requestCount++
       const url = new URL(req.url)
+      state.requestLog.push({ path: url.pathname, method: req.method })
       const auth = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
 
       if (url.pathname === "/api/web/auth/v1/refresh") {
@@ -128,6 +150,21 @@ export function fakeRaccoon() {
       // just chat: the whole account is flagged
       if (state.riskCode)
         return json(429, { error: { code: state.riskCode, message: state.riskBody, type: "rate_limit_error" } })
+
+      // the IAM RaccoonWork product agreement: GET access, then POST confirm
+      // (the confirm carries no body; recorded verbatim to prove it)
+      if (url.pathname === "/api/iam/v1/products/work/access") {
+        state.workAccessCalls++
+        state.workAccessHeaders.push(Object.fromEntries(req.headers))
+        return json(state.workAccess.status, state.workAccess.body)
+      }
+      if (url.pathname === "/api/iam/v1/products/work/agreements/confirm") {
+        state.workConfirmCalls++
+        state.workConfirmHeaders.push(Object.fromEntries(req.headers))
+        const raw = await req.text().catch(() => "")
+        state.workConfirmBodies.push(raw)
+        return json(state.workConfirm.status, state.workConfirm.body)
+      }
 
       if (url.pathname === "/api/web/llm/v2/chat/completions") {
         state.chatInFlight++
