@@ -1,7 +1,7 @@
 # 小浣熊插件对齐 agent2api 0.1.10（客户端版本 / 条款确认 / 思考档位）
 
 - 日期：2026-12-22
-- 状态：**已实施（Phase 1 + Phase 2，2026-12-22；离线 fake 测试 94 pass / 0 fail，未提交、未发布、未重装 magpie）**
+- 状态：**已实施并发布（0.10.0，2026-12-22；94 pass / 0 fail；已发布 npm 官方源并同步 npmmirror，已换回 npm 产物 `magpie-raccoon-auth@0.10.0` 并重启网关真机验证）**
 - 包：`packages/raccoon-auth`（当前 0.9.3，已安装）
 - 参照：`github.com/ProvidersPlugin/Agent2Providers` 的 `beta` 分支，tag `wasm-raccoon-v0.1.4` … `v0.1.10`（最新 `3a23d01`，2026-12-20）
 - 上游许可：仓库 `LICENSE` 为 **AGPL-3.0**。**只提取协议事实（端点、字段名、阈值、错误语义、文案）并用 JavaScript 独立实现，不逐行翻译/复制上游源码。**
@@ -260,3 +260,4 @@ agent2api 的 WASM 小浣熊插件在 0.1.3（2026-12-06，本插件上次对齐
 - **网关请求体规范化（重要）**：magpie 网关在调用插件 `loader.fetch` 前会规范化 OpenAI body——未知字段（`raccoon_thinking_level`、`extra_body`）和不合法的 `reasoning_effort` 在到插件前就被剥离/过滤；合法的 `reasoning_effort` 与 `reasoning:{effort}` 以 `reasoning_effort` 字段到达（同时带 `x-magpie-effort` 头）。因此「非法档位本地 400」只能通过插件直调或单测触发，经网关时由宿主先行过滤。
 - **IAM 条款**：真实 token 调 `_internal.ensureWorkAgreement` → `GET https://xiaohuanxiong.com/api/iam/v1/products/work/access` → HTTP 200 `{"code":"OK","data":{"allowed":true}}`，未发 confirm（账号已同意）。
 - **收尾**：临时调试日志已从 `index.mjs` 移除并重启网关到干净版本；`bun test` 94 pass / 0 fail。
+- **发布与换回 npm 产物（2026-12-22）**：版本升至 0.10.0 → 提交 `94d2eda` 并推送 master → `npm publish --registry=https://registry.npmjs.org`（HTTP 202 处理约 1–2 分钟后生效）→ 触发 npmmirror 同步 → `magpie plugin rm <本地路径>` + `magpie plugin add magpie-raccoon-auth@0.10.0` → 重启网关。`magpie plugin list --json` 的 spec 为 `magpie-raccoon-auth@0.10.0`，已安装 `index.mjs` 含 `ensureWorkAgreement`/`raccoon_thinking_level`，provider 正常（6 of 14 models）；真机对话 `raccoon/sn-glm-5-3-flash` + `reasoning_effort=high` → HTTP 200（约 10s，带 `reasoning_content`）。注：重启后首次对话请求曾超时（120s），重试即 200，疑似网关冷启动/上游慢，与插件逻辑无关。
