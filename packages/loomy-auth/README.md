@@ -4,7 +4,7 @@ Loomy（讯飞，`loomyad.xunfei.cn` / `loomy.xunfei.cn`）的 magpie provider �
 
 请求形态移植自 [aimod-cc/agent2api](https://github.com/aimod-cc/agent2api)（MIT）的 `providers/loomy`，按 magpie 插件 API 重写。
 
-> **真机验证**：2026-12-12 通过 magpie 网关实测对话与流式均正常；图片生成在本账号返回 406「当前账号暂不支持图片生成」，属账号权益限制。2026-12-22 直接运行工作区 0.4.1 插件验证 Loomy 2.0：默认账号每日余额 0 → 5000、状态 available → claimed，真实目录过滤 seedance，非流式/流式对话均 HTTP 200；尚未发布或换装 npm 插件。密码登录与错误分类仍只有离线测试。
+> **真机验证**：2026-12-12 通过 magpie 网关实测对话与流式均正常；图片生成在本账号返回 406「当前账号暂不支持图片生成」，属账号权益限制。2026-12-22 发布 `magpie-loomy-auth@0.4.1` 并换装为 npm 产物、重启网关：直接调用已安装的 `auth.checkin` 返回 `done`（今日已领取，不重复提交），网关真实模型目录 9 个且无 seedance，非流式/流式对话均 HTTP 200，流式收到 `[DONE]`。密码登录与错误分类仍只有离线测试。
 
 ## 安装（本地自用）
 
