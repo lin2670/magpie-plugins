@@ -213,6 +213,19 @@ const LLM_TIMEOUT = 900_000
 const DAILY_SIGNIN_TASK_ID = "daily_signin"
 const TASK_COMPLETE_PATH = "/autoclaw-proxy/proxy/autoclaw-task-complete"
 const TASK_LIST_PATH = "/autoclaw-proxy/proxy/autoclaw-task-list"
+// the vendor retired both task routes on 2026-12-18 (HTTP 404 on both regions):
+// a retired answer is a state, not a failure, so the caller can skip the
+// segment and let the card / newbie segments decide the outcome.
+export const TASK_RETIRED = Symbol("autoclaw-task-retired")
+
+// the newbie tasks (identity-tasks): the onboarding reward surface the vendor
+// mounts on both regions with the same `{code, data}` envelope. Claiming one
+// requires a read-back, because the complete reply carries no reward amount.
+const NEWBIE_CLIENT_VERSION = "2.2.0"
+const IDENTITY_TASKS_PATH = `/agent-assetmgr/api/v1/identity-tasks?biz_app_id=autoclaw&client_version=${NEWBIE_CLIENT_VERSION}&os=win`
+const IDENTITY_COMPLETE_PATH = "/agent-assetmgr/api/v1/identity-tasks/complete"
+const NEWBIE_DONE_STATUSES = new Set(["completed", "claimed", "done"])
+const NEWBIE_VERIFY_DELAY = 800
 
 // the desktop client's 「签到卡」 (2.6): an independent daily reward that
 // stacks with the tasks above. `X-Version` is the real app version — the
@@ -382,7 +395,12 @@ async function userapiRequest(method, path, { token = "", body, timeoutMs = REQU
   }
   if (res.status === 401) throw expired("AutoClaw 登录态已失效，请重新登录")
   const payload = await res.json().catch(() => null)
-  if (!res.ok) throw new Error(`AutoClaw 接口返回 HTTP ${res.status}${payload?.msg ? `：${payload.msg}` : ""}`)
+  if (!res.ok) {
+    const err = new Error(`AutoClaw 接口返回 HTTP ${res.status}${payload?.msg ? `：${payload.msg}` : ""}`)
+    // the retired-route check lives on the caller (task-complete 404/410)
+    err.httpStatus = res.status
+    throw err
+  }
   if (!payload || typeof payload !== "object") throw new Error("AutoClaw 接口返回了无法解析的内容")
   return payload
 }
@@ -707,10 +725,10 @@ async function callUserInfo(access, deviceId, base, region = CN_REGION) {
 const userInfoBases = (region = CN_REGION) => [...new Set([userapiBase(region), userInfoAltBase(region)])]
 
 // GET the task list. Resolves an array (possibly empty) when the host answered,
-// null when it answered something unusable (5xx / non-envelope). The 国内版
-// wraps the array in `{code, data}`; the 国际版 returns the bare array. 401/403
-// throw: quota and ban carry signIn "kept", anything else is the sign-in
-// (expired).
+// TASK_RETIRED when the route itself is gone (404/410), null when it answered
+// something unusable (5xx / non-envelope). The 国内版 wraps the array in
+// `{code, data}`; the 国际版 returns the bare array. 401/403 throw: quota and
+// ban carry signIn "kept", anything else is the sign-in (expired).
 async function callTaskList(access, region = CN_REGION) {
   let res
   try {
@@ -731,6 +749,7 @@ async function callTaskList(access, region = CN_REGION) {
       })
     throw expired(`登录已失效（HTTP ${res.status}）`)
   }
+  if (res.status === 404 || res.status === 410) return TASK_RETIRED
   if (!res.ok) return null
   const payload = await res.json().catch(() => null)
   // the 国际版 answers the task list as a bare array (measured 2026-12-12); the
@@ -740,6 +759,90 @@ async function callTaskList(access, region = CN_REGION) {
   if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
   if (code != null && code !== 0) return null
   return Array.isArray(payload?.data) ? payload.data : null
+}
+
+// one identity-tasks entry → { category, status, title, reward }, or null when
+// it carries no usable category. `task_category` is the client's field; the
+// other names stay as fallbacks for an upstream rollback.
+function normalizeNewbieTask(task) {
+  const category = String(task?.task_category ?? task?.category ?? task?.id ?? "").trim()
+  if (!category) return null
+  return {
+    category,
+    status: String(task?.status ?? "").trim().toLowerCase(),
+    title: String(task?.title ?? task?.task_name ?? task?.name ?? category).trim(),
+    reward: toNum(task?.reward_points) ?? 0,
+  }
+}
+
+// GET the newbie task list → normalized tasks, or null when the read is
+// unusable (transport / non-2xx besides 401 / non-envelope / non-zero code).
+// An expired sign-in throws; every other failure lets the caller skip the
+// segment without blocking the card or the daily task.
+async function callIdentityTasks(access, region = CN_REGION) {
+  let res
+  try {
+    res = await fetch(`${userapiBase(region)}${IDENTITY_TASKS_PATH}`, {
+      headers: userapiHeaders(access, region),
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch {
+    return null
+  }
+  if (res.status === 401) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
+  if (!res.ok) return null
+  const payload = await res.json().catch(() => null)
+  const code = codeOf(payload)
+  if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
+  if (code != null && code !== 0) return null
+  const raw = payload?.data?.tasks
+  if (!Array.isArray(raw)) return null
+  return raw.map(normalizeNewbieTask).filter(Boolean)
+}
+
+// POST identity-tasks/complete and confirm by reading the list back: the reply
+// carries no reward amount, so the reward comes from the re-read item and only
+// a completed/claimed/done status counts as claimed. A status still `claim`
+// (or an unreadable re-read) gets one 800ms retry before reporting unconfirmed.
+// Expired sign-ins throw; every other failure returns { kind:"failed", reason }.
+async function claimNewbieTask(access, deviceId, category, region = CN_REGION) {
+  let payload
+  try {
+    payload = await userapiRequest(
+      "POST",
+      IDENTITY_COMPLETE_PATH,
+      {
+        token: access,
+        body: {
+          biz_app_id: "autoclaw",
+          client_version: NEWBIE_CLIENT_VERSION,
+          os: "win",
+          source_id: "autoclaw",
+          device_id: String(deviceId ?? ""),
+          task_category: category,
+        },
+      },
+      region,
+    )
+  } catch (e) {
+    if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
+    return { kind: "failed", reason: String(e?.message ?? e) }
+  }
+  const code = codeOf(payload)
+  if (code != null && AUTH_EXPIRED_CODES.has(code)) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
+  if (code !== 0) return { kind: "failed", reason: String(payload?.msg ?? payload?.message ?? `code=${code ?? "null"}`) }
+  const completedItem = async () => {
+    const tasks = await callIdentityTasks(access, region)
+    const item = Array.isArray(tasks) ? tasks.find((t) => t.category === category) : null
+    return item && NEWBIE_DONE_STATUSES.has(item.status) ? item : null
+  }
+  let done = await completedItem()
+  if (!done) {
+    await new Promise((resolve) => setTimeout(resolve, NEWBIE_VERIFY_DELAY))
+    done = await completedItem()
+  }
+  if (done) return { kind: "claimed", reward: done.reward }
+  return { kind: "unconfirmed", reason: "领取结果未确认" }
 }
 
 // ── token renewal ──────────────────────────────────────────────────────────
@@ -2759,10 +2862,13 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
             .filter((w) => w.balance != null && w.balance > 0 && Math.round(w.balance) !== Math.round(total))
             .slice(0, 3)
 
-          // the daily check-in's state (a task-list read; unreadable = no row)
+          // the daily check-in's state (a task-list read; unreadable = no row;
+          // a retired 404/410 keeps a row that says the task route is gone)
           let signin = null
+          let taskRetired = false
           try {
             const tasks = await callTaskList(token, region)
+            if (tasks === TASK_RETIRED) taskRetired = true
             const task = Array.isArray(tasks) ? tasks.find((t) => t?.task_id === DAILY_SIGNIN_TASK_ID) : null
             if (task) signin = { status: String(task.status ?? ""), reward: toNum(task.reward_points) ?? 0 }
           } catch {}
@@ -2799,18 +2905,24 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
           const cardCounts = card?.visible === true
           const cardTaken = cardCounts && (card.status === "claimed" || card.claimed > 0)
           const reward = (signin ? signin.reward : 0) + (cardCounts ? Math.max(0, card.dailyAmount) : 0)
-          if (signin || cardCounts) {
+          if (signin || cardCounts || taskRetired) {
             // with no task info the card alone decides the state (a 300 card
             // day is still a signed day); an unreadable card leaves the task
-            // state alone
-            const done = cardCounts ? (signin ? signin.status === "completed" : true) && cardTaken : signin.status === "completed"
+            // state alone. A retired task route states that instead of a
+            // misleading "未签": only the card amount remains on the row.
+            const done = cardCounts
+              ? (signin ? signin.status === "completed" : true) && cardTaken
+              : signin?.status === "completed"
+            const display = taskRetired
+              ? `任务接口已下线${cardCounts ? `（+${fmtPoints(Math.max(0, card.dailyAmount))} 签到卡）` : ""}`
+              : done
+                ? `今日已签 ✓${reward ? ` +${fmtPoints(reward)}` : ""}`
+                : `今日未签${reward ? `（+${fmtPoints(reward)}）` : ""}`
             windows.push({
               name: "每日签到",
               used: 0,
               aside: true,
-              display: done
-                ? `今日已签 ✓${reward ? ` +${fmtPoints(reward)}` : ""}`
-                : `今日未签${reward ? `（+${fmtPoints(reward)}）` : ""}`,
+              display,
             })
           }
           // points are a pure balance: no total/no used. This window is the one
@@ -3029,7 +3141,8 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
         if (cardResult.kind === "dayNotTurned") return note({ outcome: "inactive", credit: 0, message: withCard("") })
 
         // one task's press → { kind:"claimed", reward } | { kind:"done" } |
-        // { kind:"failed", reason }; auth failures throw expired
+        // { kind:"failed", reason } | { kind:"retired" }; auth failures throw
+        // expired
         const press = async (taskId) => {
           // the pre-write snapshot must precede the first write, whichever
           // segment (card or task) performs it
@@ -3039,6 +3152,9 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
             payload = await userapiRequest("POST", TASK_COMPLETE_PATH, { token: a.access, body: { task_id: taskId } }, region)
           } catch (e) {
             if (e?.signIn === "expired" || e instanceof SignedOut) throw expired("AutoClaw 登录态已失效，无法签到（请重新登录）")
+            // the submit route retired after the list stayed up: the task
+            // segment is inactive, never failed
+            if (e?.httpStatus === 404 || e?.httpStatus === 410) return { kind: "retired" }
             return { kind: "failed", reason: String(e?.message ?? e) }
           }
           const code = codeOf(payload)
@@ -3055,7 +3171,10 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
 
         // ② the task list: an answered list drives which tasks to press; an
         // unanswered one (network / 5xx / non-envelope) falls back to pressing
-        // both, as before (the endpoint is idempotent). 401/403 throw.
+        // the task, as before (the endpoint is idempotent). A retired route
+        // (404/410) is a state, not a failure: the task segment goes inactive
+        // and the card / newbie segments still decide the outcome. 401/403
+        // throw (quota / ban keep the sign-in).
         let tasks = null
         try {
           tasks = await callTaskList(a.access, region)
@@ -3071,50 +3190,85 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
         // the desktop client nor the web app ships the feature at all). Skip
         // pressing it — it would cost a request and report a phantom credit.
         let signin
-        if (Array.isArray(tasks)) {
+        let absentTask = false
+        if (tasks === TASK_RETIRED) {
+          signin = { kind: "retired" }
+        } else if (Array.isArray(tasks)) {
           const signinTask = tasks.find((t) => t?.task_id === DAILY_SIGNIN_TASK_ID)
-          // no task to press: the card alone decides the outcome. Pre-0.6.0
-          // this returned `inactive` right here, which would lose the card on
-          // every day the vendor shipped an empty task list.
+          // no task to press: the card alone decides the outcome (the
+          // pre-0.6.0 early return would have lost the card on every day the
+          // vendor shipped an empty task list)
           if (!signinTask) {
-            if (cardResult.kind === "skipped") return note({ outcome: "inactive", message: "当前没有签到活动" })
-            const outcome =
-              cardResult.kind === "claimed"
-                ? "claimed"
-                : cardResult.kind === "done"
-                  ? "done"
-                  : cardResult.kind === "failed"
-                    ? "failed"
-                    : "inactive"
-            const credit = cardResult.kind === "claimed" ? cardResult.amount : 0
-            return finish({ outcome, credit, message: withCard("当前没有签到任务") })
+            absentTask = true
+            signin = { kind: "absent" }
+          } else {
+            signin = String(signinTask.status ?? "") === "completed" ? { kind: "done" } : await press(DAILY_SIGNIN_TASK_ID)
           }
-          signin = String(signinTask.status ?? "") === "completed" ? { kind: "done" } : await press(DAILY_SIGNIN_TASK_ID)
         } else {
           signin = await press(DAILY_SIGNIN_TASK_ID)
         }
 
-        const signinText =
-          signin.kind === "claimed"
+        // ③ the newbie tasks (identity-tasks): the vendor's remaining
+        // onboarding rewards. A claimable item is claimed and confirmed by
+        // reading the list back; an unconfirmed claim never counts as credit.
+        // A failed / empty read skips the segment without blocking the rest;
+        // an expired sign-in throws, like every other segment.
+        let newbieCredit = 0
+        let newbieClaimed = false
+        const newbieMessages = []
+        const identityTasks = await callIdentityTasks(a.access, region)
+        if (Array.isArray(identityTasks)) {
+          // the fallback chain matters for pasted-token accounts with no
+          // stored deviceId: the activity segment resolves it the same way
+          const deviceId = accountDeviceId(a, a.access, a.refresh)
+          for (const task of identityTasks) {
+            if (task.status !== "claim") continue
+            await takeCreditBefore()
+            const claimed = await claimNewbieTask(a.access, deviceId, task.category, region)
+            if (claimed.kind === "claimed") {
+              newbieClaimed = true
+              newbieCredit += claimed.reward
+              newbieMessages.push(`新手任务 ${task.title} +${fmtPoints(claimed.reward)}`)
+            } else if (claimed.kind === "unconfirmed") {
+              newbieMessages.push(`新手任务 ${task.title}：领取结果未确认`)
+            } else {
+              newbieMessages.push(`新手任务 ${task.title}：${claimed.reason}`)
+            }
+          }
+        }
+
+        const signinText = absentTask
+          ? cardResult.kind === "skipped" && newbieMessages.length === 0
+            ? "当前没有签到活动"
+            : "当前没有签到任务"
+          : signin.kind === "claimed"
             ? signin.reward > 0
               ? `签到成功，获得 ${signin.reward} 积分`
               : "签到成功"
             : signin.kind === "done"
               ? "今天已签到"
-              : `签到失败：${signin.reason}`
+              : signin.kind === "retired"
+                ? "签到任务接口已下线"
+                : `签到失败：${signin.reason}`
         // the reference `merge_parts` order: failed < pending < claimed < done <
         // ineligible. A card still being paid out (or whose claim failed) must
         // not be hidden behind a paid task — the next poll has to retry it; an
         // ineligible card never blocks a paid task. `processing` becomes the
-        // existing `inactive` (the host has no `pending` outcome).
+        // existing `inactive` (the host has no `pending` outcome). A submitted
+        // newbie claim lowers the result to inactive at most (never done) and
+        // is additive when it is the only claim.
         const rank = { failed: 0, processing: 1, claimed: 2, done: 3, ineligible: 4, inactive: 5 }
         const cardState =
           cardResult.kind === "claimed" || cardResult.kind === "done" || cardResult.kind === "failed" ||
           cardResult.kind === "processing" || cardResult.kind === "ineligible"
             ? cardResult.kind
             : "inactive"
-        const taskState = signin.kind === "claimed" || signin.kind === "failed" ? signin.kind : signin.kind === "done" ? "done" : "inactive"
-        const best = rank[cardState] <= rank[taskState] ? cardState : taskState
+        const taskState =
+          signin.kind === "claimed" || signin.kind === "failed" || signin.kind === "done" ? signin.kind : "inactive"
+        const newbieState = newbieClaimed ? "claimed" : "inactive"
+        let best = cardState
+        if (rank[taskState] < rank[best]) best = taskState
+        if (rank[newbieState] < rank[best]) best = newbieState
         const outcome =
           best === "failed"
             ? "failed"
@@ -3125,10 +3279,14 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
                 : best === "done"
                   ? "done"
                   : "inactive"
-        const credit = outcome === "claimed"
-          ? (cardResult.kind === "claimed" ? cardResult.amount : 0) + (signin.kind === "claimed" ? signin.reward ?? 0 : 0)
-          : 0
-        return finish({ outcome, credit, message: withCard(signinText) })
+        const credit =
+          outcome === "claimed"
+            ? (cardResult.kind === "claimed" ? cardResult.amount : 0) +
+              (signin.kind === "claimed" ? signin.reward ?? 0 : 0) +
+              newbieCredit
+            : 0
+        const message = [signinText, ...newbieMessages, cardText].filter(Boolean).join("；")
+        return finish({ outcome, credit, message })
       },
       methods,
     },
@@ -3232,6 +3390,10 @@ export const _internal = {
   webEntryHintText,
   WEB_ENTRY_WINDOW,
   TASK_LIST_PATH,
+  TASK_RETIRED,
+  IDENTITY_TASKS_PATH,
+  IDENTITY_COMPLETE_PATH,
+  NEWBIE_CLIENT_VERSION,
   CHECKIN_CARD_PATH,
   CHECKIN_CLAIM_PATH,
   CHECKIN_CARD_VERSION,
@@ -3263,6 +3425,9 @@ export const _internal = {
   userInfoBases,
   userInfoAltBase,
   callTaskList,
+  normalizeNewbieTask,
+  callIdentityTasks,
+  claimNewbieTask,
   jwtClaim,
   jwtEnd,
   accountDeviceId,

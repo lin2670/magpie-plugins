@@ -1032,6 +1032,34 @@ describe("checkin card", () => {
     expect(fake.state.claimCalls).toBe(0)
   })
 
+  // the newbie messages change the wording (there *is* activity), but the
+  // absent task list itself never turns into a failed or claimed outcome
+  test("an empty task list with newbie messages stays inactive with the task wording", async () => {
+    fake.state.taskListMode = "empty"
+    fake.state.newbieTasks = [
+      { task_category: "todo_one", status: "todo", title: "未达成", reward_points: 100 },
+    ]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.message).toBe("当前没有签到活动")
+    expect(fake.state.identityCompleteCalls).toBe(0)
+  })
+
+  // a message-producing newbie claim flips the wording to 「任务」 but the
+  // outcome still rides the task segment's inactive, never a phantom claim
+  test("an empty task list with a claimed newbie task keeps inactive but reports it", async () => {
+    fake.state.taskListMode = "empty"
+    fake.state.newbieTasks = [
+      { task_category: "first_chat", status: "claim", title: "首次对话", reward_points: 200 },
+    ]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed") // the newbie claim is real credit
+    expect(result.credit).toBe(200)
+    expect(result.message).toContain("当前没有签到任务")
+    expect(result.message).toContain("新手任务 首次对话 +200")
+    expect(fake.state.identityCompleteCalls).toBe(1)
+  })
+
   test("the idempotency key is stable per account per Beijing day", () => {
     const key = _internal.accountKey("autoclaw", { uid: "20260001" })
     const a = _internal.checkinClientRequestId(key, "2026-11-26")
@@ -1599,5 +1627,167 @@ describe("checkin card in usage", () => {
     const after = await plugin.auth.usage(getAuth)
     expect(fake.state.cardCalls).toBe(4) // read + post-claim read-back + the cleared cache
     expect(signinWindow(after).display).toBe("今日已签 ✓ +500")
+  })
+})
+
+describe("task endpoint retired (404)", () => {
+  const pressed = () => fake.state.taskCalls.map((c) => c.task_id)
+
+  test("a 404 task list is inactive with the retired wording, the card still claims", async () => {
+    fake.state.taskListMode = "retired"
+    cardOn()
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300) // the card only
+    expect(result.message).toContain("签到任务接口已下线")
+    expect(result.message).toContain("签到卡 +300")
+    expect(result.message).not.toContain("404")
+    expect(fake.state.taskListCalls).toBe(1)
+    expect(pressed()).toEqual([])
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("a 404 task list with an invisible card stays inactive and says retired", async () => {
+    fake.state.taskListMode = "retired"
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.credit).toBe(0)
+    expect(result.message).toBe("签到任务接口已下线")
+    expect(pressed()).toEqual([])
+  })
+
+  test("callTaskList resolves the RETIRED sentinel on 404", async () => {
+    fake.state.taskListMode = "retired"
+    expect(await _internal.callTaskList(fake.state.access)).toBe(_internal.TASK_RETIRED)
+  })
+
+  test("a readable list + a 404 task-complete degrades the task segment to retired", async () => {
+    fake.state.taskCompleteMode = "retired"
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("inactive")
+    expect(result.credit).toBe(0)
+    expect(result.message).toBe("签到任务接口已下线")
+    expect(pressed()).toEqual(["daily_signin"])
+  })
+
+  test("retired task + already claimed card stays done", async () => {
+    fake.state.taskListMode = "retired"
+    cardOn({ cardStatus: "claimed", cardClaimable: 0 })
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("签到任务接口已下线")
+    expect(result.message).toContain("签到卡今日已领")
+  })
+
+  test("usage shows the retired wording on the daily row", async () => {
+    fake.state.taskListMode = "retired"
+    const usage = await plugin.auth.usage(getAuth)
+    const row = usage.windows.find((w) => w.name === "每日签到")
+    expect(row).toBeTruthy()
+    expect(row.display).toContain("已下线")
+    expect(row.display).toBe("任务接口已下线")
+  })
+
+  test("usage with a visible card shows the card amount beside the retired wording", async () => {
+    fake.state.taskListMode = "retired"
+    cardOn()
+    const usage = await plugin.auth.usage(getAuth)
+    const row = usage.windows.find((w) => w.name === "每日签到")
+    expect(row.display).toBe("任务接口已下线（+300 签到卡）")
+  })
+})
+
+describe("newbie tasks (identity-tasks)", () => {
+  const newbie = (over = {}) => ({
+    task_category: "newbie_profile",
+    status: "claim",
+    title: "完善个人资料",
+    reward_points: 100,
+    ...over,
+  })
+
+  test("a claimable newbie task is claimed, verified and credited", async () => {
+    fake.state.newbieTasks = [newbie()]
+    fake.state.signinDone = true // isolate the newbie credit
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(100)
+    expect(result.message).toContain("新手任务 完善个人资料 +100")
+    expect(fake.state.identityCompleteCalls).toBe(1)
+    expect(fake.state.lastIdentityCompleteBody).toEqual({
+      biz_app_id: "autoclaw",
+      client_version: "2.2.0",
+      os: "win",
+      source_id: "autoclaw",
+      device_id: fake.state.deviceId,
+      task_category: "newbie_profile",
+    })
+    // the initial read plus the read-back confirmation
+    expect(fake.state.identityCalls).toBeGreaterThanOrEqual(2)
+    expect(fake.state.newbieTasks[0].status).toBe("completed")
+  })
+
+  test("an unconfirmed newbie claim counts no credit and says so", async () => {
+    fake.state.newbieTasks = [newbie()]
+    fake.state.newbieCompleteNoFlip = true
+    fake.state.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("新手任务 完善个人资料：领取结果未确认")
+    expect(fake.state.identityCompleteCalls).toBe(1)
+  })
+
+  test("a rejected newbie complete reports the upstream msg and never retries", async () => {
+    fake.state.newbieTasks = [newbie()]
+    fake.state.signinDone = true
+    fake.state.newbieCompleteCode = 500_001
+    fake.state.newbieCompleteMsg = "任务暂不可用"
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("done")
+    expect(result.credit).toBe(0)
+    expect(result.message).toContain("新手任务 完善个人资料：任务暂不可用")
+    expect(fake.state.identityCompleteCalls).toBe(1)
+  })
+
+  test("an empty newbie list sends no complete and adds no segment", async () => {
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(200)
+    expect(result.message).not.toContain("新手任务")
+    expect(fake.state.identityCalls).toBe(1)
+    expect(fake.state.identityCompleteCalls).toBe(0)
+  })
+
+  test("a 5xx identity-tasks read skips the segment and keeps the sign-in", async () => {
+    fake.state.identityStatus = 500
+    fake.state.newbieTasks = [newbie()]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(200)
+    expect(result.message).toContain("签到成功，获得 200 积分")
+    expect(result.message).not.toContain("新手任务")
+    expect(fake.state.identityCompleteCalls).toBe(0)
+  })
+
+  test("an expired identity-tasks read throws expired", async () => {
+    for (const config of [{ identityCode: 410_000 }, { identityStatus: 401 }]) {
+      fake.state.reset()
+      Object.assign(fake.state, config)
+      await expect(plugin.auth.checkin(getAuth)).rejects.toMatchObject({ signIn: "expired" })
+    }
+  })
+
+  test("already claimed or unfinished newbie items are never completed", async () => {
+    fake.state.newbieTasks = [
+      newbie({ task_category: "done_one", status: "completed", title: "已领任务" }),
+      newbie({ task_category: "todo_one", status: "todo", title: "未达成" }),
+    ]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(200)
+    expect(result.message).not.toContain("新手任务")
+    expect(fake.state.identityCompleteCalls).toBe(0)
   })
 })

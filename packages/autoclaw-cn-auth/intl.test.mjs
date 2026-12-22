@@ -253,6 +253,31 @@ describe("checkin", () => {
     expect(usage.windows.map((w) => w.name)).toEqual(["积分余额"])
   })
 
+  test("a retired task route degrades the task segment while the card still claims", async () => {
+    fake.intlState.taskListMode = "retired"
+    fake.intlState.cardVisible = true
+    fake.intlState.cardClaimable = 300
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(result.message).toContain("签到任务接口已下线")
+    expect(result.message).toContain("签到卡 +300")
+    expect(fake.intlState.taskCalls).toEqual([])
+  })
+
+  test("claims a newbie task on the 国际版 host", async () => {
+    fake.intlState.newbieTasks = [
+      { task_category: "intl_newbie", status: "claim", title: "完善资料", reward_points: 200 },
+    ]
+    fake.intlState.signinDone = true
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(200)
+    expect(result.message).toContain("新手任务 完善资料 +200")
+    expect(fake.intlState.identityCompleteCalls).toBe(1)
+    expect(fake.state.identityCompleteCalls).toBe(0)
+  })
+
   test("a near-expiry token renews against the 国际版 host", async () => {
     saved = {
       type: "oauth",

@@ -3,6 +3,11 @@
 // port (they share a host in the real vendor).
 
 import { createHash } from "node:crypto"
+import { _internal } from "./index.mjs"
+
+// the client version the plugin stamps on identity-tasks traffic — read from
+// the plugin itself so a bump there cannot silently stale the fake's checks
+const NEWBIE_CLIENT_VERSION = _internal.NEWBIE_CLIENT_VERSION
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
@@ -103,8 +108,23 @@ function makeState(kind) {
     // status to fail the wallets read with
     walletSequence: [],
     walletStatus: 0,
-    // task-list answering: normal | empty | error | quota | banned
+    // task-list answering: normal | empty | error | quota | banned | retired
     taskListMode: "normal",
+    // task-complete answering: "" = follow taskListMode (retired → 404);
+    // "retired" forces the submit route's 404 while the list stays readable
+    taskCompleteMode: "",
+    // the newbie tasks (identity-tasks): the configured list (default empty)
+    // and optional HTTP / business-code overrides for the read. complete flips
+    // the matching item to completed unless newbieCompleteNoFlip is set.
+    newbieTasks: [],
+    newbieCompleteCode: 0,
+    newbieCompleteMsg: "",
+    newbieCompleteNoFlip: false,
+    identityStatus: 0,
+    identityCode: 0,
+    identityCalls: 0,
+    identityCompleteCalls: 0,
+    lastIdentityCompleteBody: null,
     // the campaign ledger rows and an HTTP status to fail with
     campaignEntries: [],
     ledgerStatus: 0,
@@ -215,6 +235,16 @@ function makeState(kind) {
       state.walletSequence = []
       state.walletStatus = 0
       state.taskListMode = "normal"
+      state.taskCompleteMode = ""
+      state.newbieTasks = []
+      state.newbieCompleteCode = 0
+      state.newbieCompleteMsg = ""
+      state.newbieCompleteNoFlip = false
+      state.identityStatus = 0
+      state.identityCode = 0
+      state.identityCalls = 0
+      state.identityCompleteCalls = 0
+      state.lastIdentityCompleteBody = null
       state.campaignEntries = []
       state.ledgerStatus = 0
       state.incomeSequence = []
@@ -317,6 +347,8 @@ export function fakeAutoClaw() {
         "/agent-assetmgr/api/v2/wallets",
         "/agent-assetmgr/api/v1/points/expiring",
         "/agent-assetmgr/api/v1/ledgers_std",
+        "/agent-assetmgr/api/v1/identity-tasks",
+        "/agent-assetmgr/api/v1/identity-tasks/complete",
         "/agentpay/v1/assistant/subscribe-info",
         "/autoclaw-proxy/proxy/autoclaw-task-complete",
         "/autoclaw-proxy/proxy/autoclaw-task-list",
@@ -456,6 +488,9 @@ export function fakeAutoClaw() {
 
         if (path === "/autoclaw-proxy/proxy/autoclaw-task-complete") {
           state.taskCalls.push(body)
+          const completeMode = state.taskCompleteMode || state.taskListMode
+          if (completeMode === "retired")
+            return new Response("404 page not found", { status: 404, headers: { "content-type": "text/plain" } })
           const id = body.task_id
           const ids = intl ? INTL_TASK_IDS : CN_TASK_IDS
           if (!ids.includes(id)) return json(200, { code: 400_001, msg: "参数错误" })
@@ -481,6 +516,8 @@ export function fakeAutoClaw() {
 
         if (path === "/autoclaw-proxy/proxy/autoclaw-task-list") {
           state.taskListCalls++
+          if (state.taskListMode === "retired")
+            return new Response("404 page not found", { status: 404, headers: { "content-type": "text/plain" } })
           if (state.taskListMode === "error") return json(500, { code: 500_000, msg: "内部错误" })
           if (state.taskListMode === "quota") return json(403, { code: 810_000, message: "GLM-5.3 免费额度已用完，请升级会员" })
           if (state.taskListMode === "banned") return json(403, { code: 410_004, message: "The account has been banned" })
@@ -505,6 +542,52 @@ export function fakeAutoClaw() {
               { task_id: "daily_inspiration_center", status: "completed", reward_points: 200, client_triggered: true },
             ],
           })
+        }
+
+        // ── newbie tasks (identity-tasks) ───────────────────────────────
+        // The vendor's onboarding reward surface; read by GET, claimed by
+        // POST with the six client fields, confirmed by a list read-back.
+        if (path === "/agent-assetmgr/api/v1/identity-tasks") {
+          state.identityCalls++
+          if (
+            url.searchParams.get("biz_app_id") !== "autoclaw" ||
+            url.searchParams.get("client_version") !== NEWBIE_CLIENT_VERSION ||
+            url.searchParams.get("os") !== "win"
+          )
+            return json(400, { code: 400_001, msg: "参数错误" })
+          if (state.identityStatus) return json(state.identityStatus, { code: 500_000, msg: "内部错误" })
+          if (state.identityCode) return json(200, { code: state.identityCode, msg: "查询失败" })
+          const done = (t) => ["completed", "claimed", "done"].includes(String(t?.status ?? "").trim().toLowerCase())
+          return json(200, {
+            code: 0,
+            msg: "ok",
+            data: {
+              all_tasks_completed: state.newbieTasks.length > 0 && state.newbieTasks.every(done),
+              tasks: state.newbieTasks,
+            },
+          })
+        }
+
+        if (path === "/agent-assetmgr/api/v1/identity-tasks/complete") {
+          state.identityCompleteCalls++
+          state.lastIdentityCompleteBody = body
+          const required = ["biz_app_id", "client_version", "os", "source_id", "device_id", "task_category"]
+          if (required.some((key) => typeof body?.[key] !== "string" || body[key].trim() === ""))
+            return json(200, { code: 400_001, msg: "参数错误" })
+          if (
+            body.biz_app_id !== "autoclaw" ||
+            body.client_version !== NEWBIE_CLIENT_VERSION ||
+            body.os !== "win" ||
+            body.source_id !== "autoclaw"
+          )
+            return json(200, { code: 400_001, msg: "参数错误" })
+          if (state.newbieCompleteCode)
+            return json(200, { code: state.newbieCompleteCode, msg: state.newbieCompleteMsg || "领取失败" })
+          const categoryOf = (t) => String(t?.task_category ?? t?.category ?? t?.id ?? "").trim()
+          const task = state.newbieTasks.find((t) => categoryOf(t) === body.task_category)
+          if (!task) return json(200, { code: 400_001, msg: "参数错误" })
+          if (!state.newbieCompleteNoFlip) task.status = "completed"
+          return json(200, { code: 0, msg: "ok", data: { already_completed: false } })
         }
 
         // ── the desktop client's 「签到卡」 (2.5.x) ─────────────────────
