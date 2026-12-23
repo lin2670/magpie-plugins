@@ -113,3 +113,18 @@ pi 1.11 的 system prompt 里模型行排在 `project_context` / `skills`（含�
 
 - 规则把任意模型的 `You are powered by the model …` 改成 `Current model: …`（社区插件同款，实测 200）；不依赖闸门是否只认 GLM，模型名再变也不会漏。
 - 改写只影响 system/developer 消息，不动对话内容。
+
+## 7. 提交、发布与安装后真机测试（2026-12-23）
+
+- 代码与规格提交：`33188d5`；GitHub `master` 推送成功（`836b33e..33188d5`）。
+- npm 发布：`npm publish --registry=https://registry.npmjs.org` → `+ magpie-autoclaw-cn-auth@0.10.0`；`npm view` 确认 `latest = 0.10.0`。
+- 换装：备份 `plugins.json` / `plugin-auth.json`（`*.bak-before-autoclaw-010-20261223-161941`）→ `magpie plugin rm "D:\Desktop\AI\magpie-plugins\packages\autoclaw-cn-auth"` → `magpie plugin add magpie-autoclaw-cn-auth@0.10.0`。`magpie plugin list --json` 的 spec 为 `magpie-autoclaw-cn-auth@0.10.0`，loaded 显示 `provides: ["autoclaw", "autoclaw-intl"]`；6 个账号（4 CN + 2 intl）原样保留。
+- 安装后真机测试：
+
+| 项目 | 结果 |
+|---|---|
+| 网关 `auto/glm-5.4` + 含中文与 GLM 模型行的 system（合成，npm 安装的插件） | HTTP 200（`group/auto-glm-5-4` SSE） |
+| pi 1.11 CLI（pi-web 内置）`--print --model magpie/auto/glm-5.4`（真实 system prompt） | 回复 `ok`，exit 0 |
+| usage.jsonl 记录 | `2026-12-23T16:24:15 pi glm-5.4 status 200 host autoclaw as 133****1200` |
+
+注：安装前（本地路径版 0.10.0）也做了同款端到端验证：`2026-12-23T16:16:15 pi glm-5.4 status 200`（in 17560 / out 3）。
