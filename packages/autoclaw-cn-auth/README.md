@@ -79,7 +79,7 @@ magpie plugin login autoclaw-intl  # 国际版：选「网页登录（z.ai / Goo
 | **路由头** | `X-Request-Model` 填**完整路由 ID**（`zai_*`/`zaicoding_*`，前缀决定计费通道），`body.model` 填**剥前缀**后的模型 ID | 上游用两个标识定位模型 |
 | **去 `X-Harness-Type`** | LLM 代理**不发** `X-Harness-Type: zcode`（账号域照发） | 带 `zcode` 在该路上稳定 403 pay-view / 406 |
 | **`max_tokens` 下限** | 小正整数（`< 10000`）抬到 `10000` | 30~8192 一律被预校验拒成 406 空体；缺省或 ≥10000 放行 |
-| **system 规范化** | 首条 system 前置 OpenClaw 身份句 + `## Tooling` 段；system/developer 里的外来身份句（ZCode / Claude Code / Codex / DeepSeek Harness / Claude Agent SDK / Cursor / Kimi Code / Hermes / pi，共 27 条，同族内长的在前）改写成中性说法；**不对裸词 `cursor` 做替换**（光标/游标是普通英文词，只匹配带 IDE 语境的完整短语） | 首句指纹 + 黑名单逐字匹配（大小写不敏感） |
+| **system 规范化** | 首条 system 前置 OpenClaw 身份句 + `## Tooling` 段；system/developer 里的外来身份句（ZCode / Claude Code / Codex / DeepSeek Harness / Claude Agent SDK / Cursor / Kimi Code / Hermes / pi / pi 1.11 模型行，共 29 条，同族内长的在前）改写成中性说法，pi 1.11 的 `You are powered by the model …` 模型行改写成 `Current model: …`（`named` 变体为 `Current model name:`；`You are powered by the model GLM-5.4` 实测 406，改写后 200，任意模型名同改）；**不对裸词 `cursor` 做替换**（光标/游标是普通英文词，只匹配带 IDE 语境的完整短语） | 首句指纹 + 黑名单逐字匹配（大小写不敏感，按 JS 字符串下标定位，中文等非 ASCII 前缀之后同样有效） |
 | **历史思考字段** | 转发前对 `messages` 每条消息**删除** `reasoning_content` / `reasoningContent` / `reasoning` 三个键（不拼进正文；工具调用 id/结果、图片、轮次顺序不动） | 上游拒读历史思考字段，拼进正文会诱发模型模仿输出标记 |
 | **SSE 回写** | 每个响应帧（含非流式响应体）的 `model` 改写为客户端请求名 | 上游回自己的路由名 |
 | **空 406 归类** | 响应 406 且响应体为空（或解析不出业务码）→ 归类「内容策略拒收」，提示保持中性多方向（① `max_tokens` 小值预校验 ② system 首句指纹 ③ 请求形态风控），不单指提示词 | 上游无原因拒收；插件没有账号冷却/额度惩罚状态，同家多号不会因一次内容拒收集体冷却 |

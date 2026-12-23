@@ -1686,19 +1686,28 @@ const FOREIGN_IDENTITIES = [
   // ── other CLI / agent identity lines (magpie-community rewrite list) ──
   ["You are Kimi Code", "You are a coding agent"],
   ["Hermes Agent", "a coding agent"],
+  // ── pi 1.11+ (pi-web) renders the active model as
+  // 「You are powered by the model ${name} (${details}).」 (system-prompt.js
+  // renderModel); the GLM-* form is an upstream 406 fingerprint (measured
+  // 2026-12-23: "You are powered by the model GLM-5.4" → 406, "GLM-5.4" alone →
+  // 200, "GLM 5.4" → 200). Same neutralisation as the community plugin
+  // (magpie-community-plugins factory/index.mjs:1044-1045); `named` first so
+  // the shorter rule cannot shred it.
+  ["You are powered by the model named", "Current model name:"],
+  ["You are powered by the model", "Current model:"],
 ]
 
-// find `from` in `text`, folding ASCII case only (index arithmetic stays on
-// byte boundaries, so slicing is safe)
+// find `from` in `text`, folding ASCII case only, over JS string indices (UTF-16
+// code units — the same units replaceAllIgnoreAsciiCase slices by; a byte
+// offset from a UTF-8 buffer used to shift after any non-ASCII character,
+// shredding the text)
 function findIgnoreAsciiCase(text, from) {
-  const haystack = Buffer.from(text, "utf8")
-  const needle = Buffer.from(from, "utf8")
-  if (!needle.length || haystack.length < needle.length) return null
-  for (let i = 0; i + needle.length <= haystack.length; i++) {
+  if (!from.length || text.length < from.length) return null
+  for (let i = 0; i + from.length <= text.length; i++) {
     let ok = true
-    for (let j = 0; j < needle.length; j++) {
-      let a = haystack[i + j]
-      let b = needle[j]
+    for (let j = 0; j < from.length; j++) {
+      let a = text.charCodeAt(i + j)
+      let b = from.charCodeAt(j)
       if (a >= 0x41 && a <= 0x5a) a += 0x20
       if (b >= 0x41 && b <= 0x5a) b += 0x20
       if (a !== b) {

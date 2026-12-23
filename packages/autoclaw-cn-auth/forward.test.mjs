@@ -109,6 +109,10 @@ const OTHER_RULES = [
   ["You are Kimi Code", "You are a coding agent"],
   ["Hermes Agent", "a coding agent"],
 ]
+const MODEL_LINE_RULES = [
+  ["You are powered by the model named", "Current model name:"],
+  ["You are powered by the model", "Current model:"],
+]
 
 // assert every rule in a group rewrites the system message to its neutral form
 const expectRewritten = async (rules) => {
@@ -195,6 +199,117 @@ describe("forwarding: identity rewrites (E.2)", () => {
 
   test("31g: Kimi Code and Hermes Agent become neutral", async () => {
     await expectRewritten(OTHER_RULES)
+  })
+
+  test("31h: pi 1.11 model line becomes `Current model:`", async () => {
+    await expectRewritten(MODEL_LINE_RULES)
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        {
+          role: "system",
+          content: "You are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).",
+        },
+      ],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain("Current model: GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).")
+    expect(content).not.toContain("You are powered by the model")
+  })
+
+  test("31i: pi 1.11 `named` model line becomes `Current model name:`", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "You are powered by the model named GLM-5.4 (id: auto/glm-5.4)." },
+      ],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain("Current model name: GLM-5.4 (id: auto/glm-5.4).")
+    expect(content).not.toContain("You are powered by the model named")
+  })
+
+  test("31j: pi 1.11 model line rewrites case-insensitively", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [{ role: "system", content: "you are powered by the model glm-5.4" }],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain("Current model: glm-5.4")
+    expect(content).not.toContain("you are powered by the model")
+  })
+
+  test("31k: pi 1.11 model line in a user message is left alone", async () => {
+    const userText = "You are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie)."
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: "system only" },
+        { role: "user", content: userText },
+      ],
+    })
+    const messages = forwarded().messages
+    expect(messages.find((m) => m.role === "user").content).toBe(userText)
+  })
+
+  test("31l: a pi 1.11 model line after Chinese text still rewrites, Chinese intact", async () => {
+    const before = "中文上下文：项目说明与技能清单"
+    const after = "结尾中文：继续对话"
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        {
+          role: "system",
+          content: `${before}\n\nYou are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).\n\n${after}`,
+        },
+      ],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain(before)
+    expect(content).toContain(after)
+    expect(content).toContain("Current model: GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).")
+    expect(content).not.toContain("You are powered by the model")
+  })
+
+  test("31m: foreign identity lines after Chinese text rewrite without cutting the Chinese", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        {
+          role: "system",
+          content: "中文前置 You are ZCode, an interactive coding agent 中文后置",
+        },
+      ],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain("中文前置 You are an interactive coding agent 中文后置")
+    expect(content).not.toContain("You are ZCode")
+  })
+
+  test("31n: a Chinese project_context with several identity lines rewrites each line verbatim", async () => {
+    const projectContext = "## project_context\n项目根目录：D:/中文/项目\n技能：中文技能说明"
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        {
+          role: "system",
+          content: `${projectContext}\n\nYou are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).\nYou are Cursor`,
+        },
+      ],
+    })
+    const content = forwarded().messages[0].content
+    expect(content).toContain(projectContext)
+    expect(content).toContain("Current model: GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).")
+    expect(content).toContain("You are a coding agent")
+    expect(content).not.toContain("You are powered by the model")
+    expect(content).not.toContain("You are Cursor")
   })
 
   test("32: a bare `cursor` is not rewritten (only the IDE phrases are)", async () => {

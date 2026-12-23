@@ -783,7 +783,31 @@ describe("helpers", () => {
     expect(_internal.rewriteIdentities("You are ZCode, an interactive coding agent")).toBe("You are an interactive coding agent")
     // the whole matched span is replaced, so the rewrite's own casing shows
     expect(_internal.rewriteIdentities("you are codex, based on GPT-5")).toBe("You are a coding agent, based on GPT-5")
+    expect(_internal.rewriteIdentities("You are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).")).toBe(
+      "Current model: GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).",
+    )
+    expect(_internal.rewriteIdentities("You are powered by the model named GLM-5.4 (id: auto/glm-5.4).")).toBe(
+      "Current model name: GLM-5.4 (id: auto/glm-5.4).",
+    )
     expect(_internal.rewriteIdentities("nothing to change")).toBe("nothing to change")
+  })
+
+  test("pi 1.11 model lines rewrite for any model, not just GLM", () => {
+    expect(_internal.rewriteIdentities("You are powered by the model DeepSeek V4.1 Flash.")).toBe("Current model: DeepSeek V4.1 Flash.")
+    expect(_internal.rewriteIdentities("you are powered by the model glm-5.4.")).toBe("Current model: glm-5.4.")
+  })
+
+  test("foreign identity rewrites keep a non-ASCII prefix intact", () => {
+    expect(_internal.rewriteIdentities("中文中文 You are powered by the model GLM-5.4.")).toBe("中文中文 Current model: GLM-5.4.")
+    expect(_internal.rewriteIdentities("中文 You are ZCode, an interactive coding agent")).toBe("中文 You are an interactive coding agent")
+  })
+
+  test("mixed Chinese and multiple identity rules leave the Chinese verbatim", () => {
+    const input =
+      "前言：中文上下文\nYou are ZCode, an interactive coding agent\n中文说明：继续\nYou are powered by the model GLM-5.4."
+    expect(_internal.rewriteIdentities(input)).toBe(
+      "前言：中文上下文\nYou are an interactive coding agent\n中文说明：继续\nCurrent model: GLM-5.4.",
+    )
   })
 
   test("a number user_id in JWT claims still yields an end time", () => {
