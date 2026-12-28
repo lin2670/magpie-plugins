@@ -329,10 +329,13 @@ const CODE_MODEL_SERVICE_DENIED = 200114
 const CODE_IAM_CONFIRM_REQUIRED = 200901
 const SOFT_COOL_RULES = {
   model_denied: { baseMs: 300e3, capMs: 1800e3, resetMs: 1800e3 },
-  edge_403: { baseMs: 60e3, capMs: 600e3, resetMs: 600e3 },
+  edge_403: { baseMs: 60e3, capMs: 600e3, resetMs: 1800e3 },
 }
-const softParks = new Map() // accountKey → { until, kind, failures, lastEnd, message }
-let softCoolPersister = null
+const softParks = new Map() // accountKey → { until, kind, failures, lastEnd, detail }
+let defaultPersisterClient = null
+function persisterFor(client) {
+  return client ?? defaultPersisterClient
+}
 
 function parseJsonSafe(text) {
   try {
@@ -352,13 +355,14 @@ function bodyBizCode(text, payload) {
 
 function isModelServiceDenied(text, payload) {
   const p = payload ?? parseJsonSafe(text)
-  const providerCode = p?.providerCode ?? p?.provider_code ?? (typeof p?.code === "string" && p.code.startsWith("raccoon_") ? p.code : null)
+  const providerCode = p?.providerCode ?? p?.provider_code ?? p?.error?.providerCode ?? p?.error?.provider_code ?? (typeof p?.code === "string" && p.code.startsWith("raccoon_") ? p.code : null)
   if (providerCode === "raccoon_model_service_denied") return true
   return bodyBizCode(text, p) === CODE_MODEL_SERVICE_DENIED
 }
 
 function needsIamConfirm(text, payload) {
-  if (riskControl(text)) return false
+  const biz = businessCode(text)
+  if (biz === 200108 || biz === 200109) return false
   return bodyBizCode(text, payload) === CODE_IAM_CONFIRM_REQUIRED
 }
 
@@ -400,13 +404,15 @@ function isEdge403(status, headers, text, payload) {
   const codeText = p && typeof p === "object" ? String(p.code ?? p.error?.code ?? "") : ""
   if (biz === 200001 || biz === 200003 || biz === 200009 || biz === 200114 || biz === 200901) return false
   if (RISK_CONTROL_CODES.has(biz)) return false
-  if (IAM_EXPIRED_CODES.has(codeText) || codeText === "AGREEMENT_REQUIRED" || codeText === "AUTH_ACCOUNT_DISABLED") return false
+  if (IAM_EXPIRED_CODES.has(codeText) || codeText === "AGREEMENT_REQUIRED" || codeText === "AUTH_ACCOUNT_DISABLED" || codeText === "authentication") return false
+  if (p && typeof p === "object" && (p.error === "authentication" || p.code === "authentication")) return false
   if (String(text ?? "").includes("authorization_verify_error")) return false
   const edgeHdr = typeof headers?.get === "function" ? headers.get("x-tt-system-error") : null
   if (edgeHdr) return true
   if (!String(text ?? "").trim()) return true
   if (looksLikeHtml(text)) return true
-  if (p === null) return false // non-empty non-HTML non-JSON garbage with no WAF header: leave as plain 403
+  // non-JSON body (JSON.parse failed or JSON literal `null` with empty raw text): no app envelope
+  if (p === null) return true
   if (Array.isArray(p)) return p.length === 0
   if (typeof p !== "object") return !String(p).trim()
   if (Object.keys(p).length === 0) return true
@@ -426,7 +432,7 @@ function softCoolWindow(auth, token = "") {
   return null
 }
 
-function softCoolMessage(win, secrets = []) {
+function softCoolMessage(win) {
   const leftMs = Math.max(1000, win.until - Date.now())
   const leftSec = Math.ceil(leftMs / 1000)
   const span = leftSec >= 60 ? `${Math.ceil(leftSec / 60)} 分钟` : `${leftSec} 秒`
@@ -445,7 +451,7 @@ function softCoolMessage(win, secrets = []) {
 }
 
 // record a soft restriction on ONE account; returns { until, retryAfter, message }
-function recordSoftCool(kind, auth, token, detail = "") {
+function recordSoftCool(kind, auth, token, detail = "", client = null) {
   const rule = SOFT_COOL_RULES[kind] ?? SOFT_COOL_RULES.model_denied
   const now = Date.now()
   const key = accountKey(auth, token)
@@ -457,32 +463,20 @@ function recordSoftCool(kind, auth, token, detail = "") {
   const entry = { until, lastEnd: until, kind, failures, detail: kind === "edge_403" ? detail : "" }
   softParks.set(key, entry)
   const out = softCoolMessage(entry)
-  entry.message = out.message
-  if (softCoolPersister && auth?.type === "oauth") {
+  const c = persisterFor(client)
+  if (c?.auth?.set && auth?.type === "oauth") {
     const next = { ...auth, softCoolUntil: until, softCoolKind: kind }
-    softCoolPersister(next).catch(() => {})
+    c.auth.set({ path: { id: ID }, body: next }).catch(() => {})
   }
   return { until, ...out }
 }
 
-// The park is persisted on the account too (restrictedUntil / restrictedCode):
-// magpie runs the CLI as a fresh process per command, so an in-memory flag
-// would be forgotten between invocations and every command would probe the
-// banned account again — exactly the retry storm that escalates a 429.
-let parkPersister = null
-// the slow-start window is written back the same way (see adoptPark)
-let slowPersister = null
-
-// parkAccount(code, auth) parks ONE account and, when an auth snapshot is at
-// hand, writes the window back so the next process honours it too
-// pool-level brake (buddy-proxy lesson): when one account gets flagged for
-// abnormal calls, the others on the same exit/IP are often next. Halve the
-// short-window thresholds of ALL accounts for 30 minutes. 200114 and edge 403
-// never arm it (neither is an account-ban signal).
+// pool-level brake: halve short-window thresholds of ALL accounts for 30
+// minutes after a real 200108/200109 ban. 200114 and edge 403 never arm it.
 const POOL_BRAKE_MS = 30 * 60e3
 let poolBrakeUntil = 0
 
-function parkAccount(code, auth, token = "") {
+function parkAccount(code, auth, token = "", client = null) {
   const until = Date.now() + (RISK_CONTROL_COOLDOWN_MS[code] ?? RISK_CONTROL_COOLDOWN_MS[200109])
   const key = accountKey(auth, token)
   parkStates.set(key, { until, code })
@@ -490,7 +484,10 @@ function parkAccount(code, auth, token = "") {
   // a new ban supersedes whatever slow-start window was open: its own window
   // opens a fresh one when it expires
   slowStates.delete(key)
-  if (parkPersister && auth?.type === "oauth") parkPersister(auth, until, code).catch(() => {})
+  const c = persisterFor(client)
+  if (c?.auth?.set && auth?.type === "oauth") {
+    c.auth.set({ path: { id: ID }, body: { ...auth, restrictedUntil: until, restrictedCode: code } }).catch(() => {})
+  }
 }
 
 // A ban that just expired is not a clean slate: the vendor watched a freshly
@@ -513,18 +510,19 @@ function slowStartMs() {
   return positiveEnv("RACCOON_SLOW_START_MS", DEFAULT_SLOW_START_MS)
 }
 
-function enterSlowStart(a, key, now) {
+function enterSlowStart(a, key, now, client = null) {
   const until = now + slowStartMs()
   slowStates.set(key, until)
-  if (!slowPersister || a?.type !== "oauth") return
+  const c = persisterFor(client)
+  if (!c?.auth?.set || a?.type !== "oauth") return
   const next = { ...a, slowUntil: until }
   delete next.restrictedUntil
   delete next.restrictedCode
-  slowPersister(next).catch(() => {})
+  c.auth.set({ path: { id: ID }, body: next }).catch(() => {})
 }
 
 // adopt a park the account already carries (set by an earlier process)
-function adoptPark(a) {
+function adoptPark(a, client = null) {
   if (!a || typeof a !== "object") return false
   const key = accountKey(a)
   const now = Date.now()
@@ -535,7 +533,7 @@ function adoptPark(a) {
   if (state) {
     if (state.until > now) return true
     parkStates.delete(key)
-    if (!(slowStates.get(key) > now)) enterSlowStart(a, key, now)
+    if (!(slowStates.get(key) > now)) enterSlowStart(a, key, now, client)
     return false
   }
   const until = typeof a.restrictedUntil === "number" ? a.restrictedUntil : 0
@@ -550,7 +548,7 @@ function adoptPark(a) {
     // fact (RaccoonNatalie still held a 2026-12-02 value on 2026-12-07), and a
     // stale one must not throttle a healthy account for four hours.
     const freshly = now - until <= SLOW_START_ARM_MS
-    if (freshly && !(slowStates.get(key) > now)) enterSlowStart(a, key, now)
+    if (freshly && !(slowStates.get(key) > now)) enterSlowStart(a, key, now, client)
     return false
   }
   const slowUntil = toInt(a.slowUntil) ?? 0
@@ -633,7 +631,62 @@ function throttleLimits(key, now = Date.now()) {
   }
 }
 
-const estimateTokens = (raw) => Math.ceil(String(raw ?? "").length / 3)
+// estimate prompt tokens from a chat body (string or parsed object): CJK or
+// plain text at chars/3 as before, but WITHOUT counting base64 `data:` image
+// payloads (a 1 MB screenshot used to be estimated as ~330k prompt tokens).
+// Image entries get a small fixed nominal cost instead. Threshold defaults
+// themselves are unchanged (3M / 8M).
+const IMAGE_NOMINAL_TOKENS = 1500
+const textTokens = (s) => Math.ceil(String(s ?? "").length / 3)
+
+function estimateTokens(raw) {
+  let body = raw
+  if (typeof raw !== "string" || !raw.trim().startsWith("{")) {
+    if (typeof raw !== "string") {
+      try {
+        body = JSON.parse(String(raw))
+      } catch {}
+    } else {
+      body = null
+    }
+  } else {
+    try {
+      body = JSON.parse(raw)
+    } catch {
+      body = null
+    }
+  }
+  if (!body || typeof body !== "object" || !Array.isArray(body.messages)) {
+    return textTokens(typeof raw === "string" ? raw : JSON.stringify(raw ?? ""))
+  }
+  // non-message fields (model, tools, params) contribute as ordinary text
+  const { messages, ...rest } = body
+  let total = Object.keys(rest).length ? textTokens(JSON.stringify(rest)) : 0
+  for (const m of messages) {
+    if (!m || typeof m !== "object") {
+      total += textTokens(JSON.stringify(m ?? ""))
+      continue
+    }
+    const { content, ...meta } = m
+    if (Object.keys(meta).length) total += textTokens(JSON.stringify(meta))
+    if (typeof content === "string") {
+      total += textTokens(content)
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (typeof part === "string") total += textTokens(part)
+        else if (part && typeof part === "object") {
+          const isImage = part.type === "image_url" || part.type === "image" || part.image_url || (typeof part.text !== "string" && part.data)
+          if (isImage) total += IMAGE_NOMINAL_TOKENS
+          else if (typeof part.text === "string") total += textTokens(part.text)
+          else total += textTokens(JSON.stringify(part))
+        }
+      }
+    } else if (content != null) {
+      total += textTokens(JSON.stringify(content))
+    }
+  }
+  return Math.max(1, total)
+}
 
 // drop entries that already left the window; timestamps are pushed in order,
 // so only the head can be stale
@@ -646,6 +699,7 @@ function rateDenied(label, shown, limit, oldest, span, now) {
   const wait = Math.max(1, Math.ceil((span - (now - oldest)) / 1000))
   return {
     ok: false,
+    retryAfter: wait,
     message: `小浣熊本地节流：${label}内已调用 ${shown} 次（上限 ${limit}），请约 ${wait} 秒后重试`,
   }
 }
@@ -672,7 +726,9 @@ function waitForBudget(rows, span, used, estimate, limit, now) {
 // admitChat checks one model call against both budgets of its own account.
 // "Rejected" means nothing was sent AND nothing was recorded: a retry after a
 // local 429 must not spend the budget the 429 was protecting.
-function admitChat(auth, raw, token = "", now = Date.now()) {
+// checkChatBudget is READ-ONLY (never pushes a window entry): a rejected or
+// never-sent request must not spend the budget it was protecting.
+function checkChatBudget(auth, raw, token = "", now = Date.now()) {
   const key = accountKey(auth, token)
   const limits = throttleLimits(key, now)
 
@@ -693,24 +749,37 @@ function admitChat(auth, raw, token = "", now = Date.now()) {
   ]
   for (const b of budgets) {
     if (b.used + estimate <= b.limit) continue
-    // A single prompt larger than the whole window is admitted when the window
-    // is otherwise empty: otherwise it could never fit and every retry was
-    // rejected forever (93 such calls since 2026-12-08). It then consumes the
-    // window alone, so the next request waits for it to age out.
     if (b.used === 0) continue
     const wait = waitForBudget(tokens, b.span, b.used, estimate, b.limit, now)
     return {
       ok: false,
+      retryAfter: wait,
       message:
         `小浣熊本地节流：${b.label} token 预算不足（已用 ${b.used}，本次约 ${estimate}，上限 ${b.limit}），` +
         `请约 ${wait} 秒后重试`,
     }
   }
-
-  // admitted: only now does the request count towards either window
-  calls.push(now)
-  tokens.push({ at: now, tokens: estimate })
   return { ok: true, estimate }
+}
+
+// recordChatCall books ONE real upstream call (called immediately before each
+// fetch, so 200901/401 retries each count once as they go out).
+function recordChatCall(auth, raw, token = "", now = Date.now()) {
+  const key = accountKey(auth, token)
+  const calls = pruneBefore(chatCalls.get(key) ?? [], now - RATE_WINDOW_30MIN_MS)
+  calls.push(now)
+  chatCalls.set(key, calls)
+  const tokens = pruneBefore(chatTokens.get(key) ?? [], now - TPM_WINDOW_DAILY_MS, (row) => row.at)
+  tokens.push({ at: now, tokens: estimateTokens(raw) })
+  chatTokens.set(key, tokens)
+  return estimateTokens(raw)
+}
+
+function admitChat(auth, raw, token = "", now = Date.now()) {
+  const res = checkChatBudget(auth, raw, token, now)
+  if (!res.ok) return res
+  recordChatCall(auth, raw, token, now)
+  return { ok: true, estimate: res.estimate }
 }
 
 // test hooks: simulate elapsed time and read back what was recorded
@@ -770,7 +839,11 @@ function makeGate() {
     },
     reset() {
       active = 0
-      queue.length = 0
+      // wake every parked waiter instead of dropping its resolver forever:
+      // their `acquire` resumes after reset and claims a fresh permit normally
+      const pending = queue.splice(0, queue.length)
+      for (const r of pending) r()
+      active = 0
     },
   }
 }
@@ -897,56 +970,81 @@ async function bodyText(input, init) {
 }
 
 // one GET on the points domain, unwrapping {code, message, data} the way
-// agent2api's request_json does (code != 0 is a failure; data null falls back
-// to the payload itself). Every call carries the web client's device headers:
-// the points endpoints are fingerprinted by the same device as the model call.
-// throws an expired error (keeps getJSON's existing contract) when a soft
-// restriction (200114 / edge 403) is returned or already cooling on the account
+// reference agent2api's request_json does. Reads the FULL body (never slices
+// a payload for parsing) and uses one shared error classifier with chat.
 function softCoolError(win) {
-  return Object.assign(new Error(softCoolMessage(win).message), { softCool: true, retryAfter: softCoolMessage(win).retryAfter })
+  const out = softCoolMessage(win)
+  return Object.assign(new Error(out.message), { softCool: true, retryAfter: out.retryAfter })
 }
 
-async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth = null) {
+function hasErrorField(payload) {
+  return !!(payload && typeof payload === "object" && payload.error && typeof payload.error === "object")
+}
+
+// Unified error-envelope classifier shared by getJSON, authFetchText and chat
+// (both the first reply AND any 200901 retry reply go through THIS exact
+// function, so a retry can never lose phrase protection).
+// Returns null for non-classified replies, else:
+//   { kind: "expired" | "park" | "soft", status, message, retryAfter?, code? }
+function classifyErrorEnvelope(status, headers, text, token, auth, client = null) {
+  const payload = parseJsonSafe(text)
+  if (status === 401) return { kind: "expired", status: 401, message: "小浣熊登录态已过期，请重新登录" }
+  const allowPhrases = !(status >= 200 && status < 300) || hasErrorField(payload)
+  const code = riskControl(text, status, allowPhrases)
+  if (code) {
+    parkAccount(code, auth, token, client)
+    const win = parkedWindow(auth, token)
+    const retryAfter = win ? Math.max(1, Math.ceil((win.until - Date.now()) / 1000)) : undefined
+    return { kind: "park", status: 429, message: riskMessage(auth, token), retryAfter }
+  }
+  if (isModelServiceDenied(text, payload)) {
+    const cool = recordSoftCool("model_denied", auth, token, "", client)
+    return { kind: "soft", status: 429, message: cool.message, retryAfter: cool.retryAfter, code: "raccoon_model_service_denied" }
+  }
+  if (isEdge403(status, headers, text, payload)) {
+    const brief = sanitizeVendorText(text, [stripBearer(token)], 120)
+    const cool = recordSoftCool("edge_403", auth, token, brief, client)
+    return { kind: "soft", status: 429, message: cool.message, retryAfter: cool.retryAfter, code: "raccoon_edge_403" }
+  }
+  return null
+}
+
+// rewrite the `model` field of a NON-STREAM JSON completion (never truncates)
+function rewriteJsonModelText(text, model) {
+  const obj = parseJsonSafe(text)
+  if (obj && typeof obj === "object" && !Array.isArray(obj) && "model" in obj) {
+    return JSON.stringify({ ...obj, model })
+  }
+  return text
+}
+
+async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth = null, client = null) {
   if (parkedWindow(auth, token)) throw new Error(riskMessage(auth, token))
-  const soft0 = softCoolWindow(auth, token)
-  if (soft0) throw softCoolError(soft0)
   const headers = { ...clientHeaders(token, "application/json"), ...extraHeaders }
-  const once = () =>
-    fetch(url, {
+  const once = async () => {
+    const res = await fetch(url, {
       method: "GET",
       headers,
       signal: AbortSignal.timeout(timeoutMs),
     })
-  let res = await once()
-  let text = await res.text().catch(() => "")
-  if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
-  const code = riskControl(text, res.status, !res.ok)
-  if (code) {
-    parkAccount(code, auth, token)
-    throw new Error(riskMessage(auth, token))
+    return { res, text: await res.text().catch(() => "") }
   }
-  if (isModelServiceDenied(text)) {
-    throw softCoolError(recordSoftCool("model_denied", auth, token))
+  // NO softCoolWindow local pre-check on read-only account endpoints (P2-9):
+  // model-channel cooldowns must not block points/bills reads
+  let got = await once()
+  let cls = classifyErrorEnvelope(got.res.status, got.res.headers, got.text, token, auth, client)
+  if (cls?.kind === "expired") throw expired(cls.message)
+  if (cls?.kind === "park") throw new Error(cls.message)
+  if (cls?.kind === "soft") throw Object.assign(new Error(cls.message), { softCool: true, retryAfter: cls.retryAfter })
+  if (needsIamConfirm(got.text) && stripBearer(token)) {
+    await iamConfirm(token, auth, client)
+    got = await once()
+    cls = classifyErrorEnvelope(got.res.status, got.res.headers, got.text, token, auth, client)
+    if (cls?.kind === "expired") throw expired(cls.message)
+    if (cls?.kind === "park") throw new Error(cls.message)
+    if (cls?.kind === "soft") throw Object.assign(new Error(cls.message), { softCool: true, retryAfter: cls.retryAfter })
   }
-  if (isEdge403(res.status, res.headers, text)) {
-    throw softCoolError(recordSoftCool("edge_403", auth, token, sanitizeVendorText(text, [stripBearer(token)], 120)))
-  }
-  // 200901: confirm the IAM identity once (upstream iam::confirm) and retry once
-  if (needsIamConfirm(text) && stripBearer(token)) {
-    await iamConfirm(token, auth)
-    res = await once()
-    text = await res.text().catch(() => "")
-    if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
-    const code2 = riskControl(text, res.status, !res.ok)
-    if (code2) {
-      parkAccount(code2, auth, token)
-      throw new Error(riskMessage(auth, token))
-    }
-    if (isModelServiceDenied(text)) throw softCoolError(recordSoftCool("model_denied", auth, token))
-    if (isEdge403(res.status, res.headers, text)) {
-      throw softCoolError(recordSoftCool("edge_403", auth, token, sanitizeVendorText(text, [stripBearer(token)], 120)))
-    }
-  }
+  const { res, text } = got
   if (!res.ok) throw new Error(`小浣熊接口返回 HTTP ${res.status}`)
   const payload = parseJsonSafe(text)
   if (!payload || typeof payload !== "object") throw new Error("小浣熊接口返回了无法解析的内容")
@@ -956,58 +1054,53 @@ async function getJSON(url, token, timeoutMs, extraHeaders, deviceId = "", auth 
 }
 
 // ── IAM RaccoonWork 附加服务条款 ────────────────────────────────────────────
-// Only IAM-issued tokens (the desktop sign-in) see the RaccoonWork product
-// agreement. The vendor gates the product behind an explicit consent: a GET on
-// /products/work/access answers whether this account has accepted it, and a
-// POST to /products/work/agreements/confirm without a body records the consent
-// on the account's behalf (the official client does the same on first use).
-// The plugin therefore checks before its account calls (profile read, device
-// bind, check-in) and confirms when needed — NOT in the chat hot path.
 const IAM_API = "/api/iam/v1"
 const WORK_ACCESS_PATH = `${IAM_API}/products/work/access`
 const WORK_CONFIRM_PATH = `${IAM_API}/products/work/agreements/confirm`
-// the auth failures an IAM endpoint answers in the envelope (HTTP 401 or a
-// business code); they all mean "sign in again", like getJSON's 401
 const IAM_EXPIRED_CODES = new Set(["AUTH_UNAUTHORIZED", "AUTH_TOKEN_EXPIRED", "TOKEN_EXPIRED", "UNAUTHORIZED"])
 
-// the business code an IAM reply carries: `code` or `error.code`, trimmed;
-// "" when it carries neither
 function iamCode(payload) {
   const raw = payload && typeof payload === "object" ? payload.code ?? payload.error?.code : null
   return raw == null ? "" : String(raw).trim()
 }
 
-// is this reply a sign-in failure (401, or an auth code in the envelope)?
 function iamExpired(status, code) {
   return status === 401 || IAM_EXPIRED_CODES.has(code)
 }
 
-// the human message an IAM reply carries: `message` or `error.message`, or
-// the fallback when it names neither
 const iamMessage = (payload, fallback = "未知错误") =>
   String((payload && typeof payload === "object" ? payload.message ?? payload.error?.message : null) || fallback)
 
-// ensureWorkAgreement checks the RaccoonWork product agreement for an IAM
-// token and confirms it when the account has not accepted it yet. A no-op for
-// any other token (or no token). Network errors are swallowed: the check is
-// best-effort and must never block the caller; a 401/auth code says the sign-in
-// expired; a disabled account and a risk-control hit throw the same errors
-// the rest of the plugin uses (park + 风控 message); an unreadable/unknown
-// reply is ignored, as the upstream treats it.
 const WORK_AGREEMENT_FAILED = "自动确认小浣熊 RaccoonWork 附加服务条款失败："
 const WORK_AGREEMENT_CACHE_MS = 10 * 60e3
 const workAgreedAt = new Map() // token → ms when allowed:true / confirm succeeded
-async function ensureWorkAgreement(token, auth = null) {
+const workInflight = new Map() // token → Promise (single-flight)
+const iamInflight = new Map()
+
+function singleFlight(map, key, make) {
+  const existing = map.get(key)
+  if (existing) return existing
+  const p = (async () => make())()
+  map.set(key, p)
+  p.finally(() => {
+    if (map.get(key) === p) map.delete(key)
+  }).catch(() => {})
+  return p
+}
+
+async function ensureWorkAgreement(token, auth = null, client = null) {
   token = stripBearer(token)
   if (!token || !isIamToken(token)) return
   if (Date.now() - (workAgreedAt.get(token) ?? 0) < WORK_AGREEMENT_CACHE_MS) return
+  return singleFlight(workInflight, token, () => _ensureWorkAgreement(token, auth, client))
+}
+
+async function _ensureWorkAgreement(token, auth, client) {
   const headers = {
     ...accountHeaders(token, "application/json"),
     "Accept-Language": "zh",
     "X-Raccoon-Language": "zh",
   }
-  // one call's reply, parsed without throwing: the status and the envelope's
-  // own code are what the decisions below read
   const ask = async (method, path) => {
     const res = await fetch(`${mainOrigin()}${path}`, {
       method,
@@ -1015,28 +1108,25 @@ async function ensureWorkAgreement(token, auth = null) {
       signal: AbortSignal.timeout(15_000),
     })
     const text = await res.text().catch(() => "")
-    let payload = null
-    try {
-      payload = JSON.parse(text)
-    } catch {}
+    const payload = parseJsonSafe(text)
     return { res, text, payload, code: iamCode(payload) }
   }
-  const denied = (code, authForPark, tok) => {
+  const denied = (code) => {
     if (code === "AUTH_ACCOUNT_DISABLED") return new Error("小浣熊账号已被禁用，请联系小浣熊客服")
-    parkAccount(code, authForPark, tok)
-    return new Error(riskMessage(authForPark, tok))
+    parkAccount(code, auth, token, client)
+    return new Error(riskMessage(auth, token))
   }
   let got
   try {
     got = await ask("GET", WORK_ACCESS_PATH)
   } catch {
-    return // network down / timeout: treat as passed
+    return
   }
   const { res, text, payload, code } = got
   if (iamExpired(res.status, code)) throw expired("小浣熊登录态已过期，请重新登录")
-  if (code === "AUTH_ACCOUNT_DISABLED") throw denied(code, auth, token)
+  if (code === "AUTH_ACCOUNT_DISABLED") throw denied(code)
   const risk = riskControl(text, res.status, !res.ok)
-  if (risk) throw denied(risk, auth, token)
+  if (risk) throw denied(risk)
   const ok = res.status >= 200 && res.status < 300 && code === "OK"
   const allowed = payload && typeof payload === "object" ? payload.data?.allowed ?? payload.allowed : undefined
   if (ok && allowed === true) {
@@ -1044,18 +1134,18 @@ async function ensureWorkAgreement(token, auth = null) {
     return
   }
   const needsAgreement = (ok && allowed === false) || code === "AGREEMENT_REQUIRED" || res.status === 403
-  if (!needsAgreement) return // 404/500 and anything else: ignore, as upstream does
+  if (!needsAgreement) return
 
   let confirm
   try {
     confirm = await ask("POST", WORK_CONFIRM_PATH)
   } catch {
-    return // the confirm attempt itself failed in transit: best-effort
+    return
   }
   if (iamExpired(confirm.res.status, confirm.code)) throw expired("小浣熊登录态已过期，请重新登录")
-  if (confirm.code === "AUTH_ACCOUNT_DISABLED") throw denied(confirm.code, auth, token)
+  if (confirm.code === "AUTH_ACCOUNT_DISABLED") throw denied(confirm.code)
   const risk2 = riskControl(confirm.text, confirm.res.status, !confirm.res.ok)
-  if (risk2) throw denied(risk2, auth, token)
+  if (risk2) throw denied(risk2)
   const confirmed = confirm.res.status >= 200 && confirm.res.status < 300 && confirm.code === "OK"
   if (confirmed) {
     workAgreedAt.set(token, Date.now())
@@ -1064,39 +1154,54 @@ async function ensureWorkAgreement(token, auth = null) {
   throw new Error(WORK_AGREEMENT_FAILED + iamMessage(confirm.payload))
 }
 
-// upstream iam::confirm (called on business code 200901, never on 200114 or 401):
-// 1) ensureWorkAgreement (10-minute cache applies), 2) POST /iam/confirm with
-// body `{}` and X-Raccoon-Language: zh, 3) success is 2xx with code === 0.
+// iam::confirm (on business code 200901): single-flight per token so concurrent
+// balance+setting_info 200901s share ONE /iam/confirm POST.
 const IAM_CONFIRM_PATH = "/api/web/auth/v1/iam/confirm"
-async function iamConfirm(token, auth = null) {
+
+async function iamConfirm(token, auth = null, client = null) {
   token = stripBearer(token)
   if (!token) return false
-  await ensureWorkAgreement(token, auth)
-  const res = await fetch(`${mainOrigin()}${IAM_CONFIRM_PATH}`, {
-    method: "POST",
-    headers: { ...accountHeaders(token, "application/json"), "X-Raccoon-Language": "zh", "Content-Type": "application/json" },
-    body: "{}",
-    signal: AbortSignal.timeout(15_000),
-  })
-  const text = await res.text().catch(() => "")
+  return singleFlight(iamInflight, token, () => _iamConfirm(token, auth, client))
+}
+
+async function _iamConfirm(token, auth, client) {
+  await ensureWorkAgreement(token, auth, client)
+  let res, text
+  try {
+    res = await fetch(`${mainOrigin()}${IAM_CONFIRM_PATH}`, {
+      method: "POST",
+      headers: { ...accountHeaders(token, "application/json"), "X-Raccoon-Language": "zh", "Content-Type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    })
+    text = await res.text().catch(() => "")
+  } catch {
+    throw new Error("小浣熊 IAM 身份确认失败（/iam/confirm）：网络请求异常或超时")
+  }
   const payload = parseJsonSafe(text)
   if (res.status === 401 || iamExpired(res.status, iamCode(payload))) throw expired("小浣熊登录态已过期，请重新登录")
   const risk = riskControl(text, res.status, !res.ok)
   if (risk) {
-    parkAccount(risk, auth, token)
-    throw new Error(riskMessage(auth, token))
+    parkAccount(risk, auth, token, client)
+    throw parked(riskMessage(auth, token))
   }
   const codeNum = Number(payload?.code ?? payload?.error?.code)
   if (res.status >= 200 && res.status < 300 && payload && codeNum === 0) return true
   throw new Error("小浣熊 IAM 身份确认失败（/iam/confirm）：" + iamMessage(payload))
 }
 
-// authenticated account JSON call with 200901 → iamConfirm → retry-once and
-// soft-restriction classification. Options:
-//   method, body, headers, timeoutMs, retryIam (default true), label
-async function authFetchText(url, token, opts = {}, auth = null) {
+// authenticated account JSON call:
+//   probe: true -> ensureDevice's user_info probe: 401 is returned raw to caller;
+//                  risk 200108/200109 ALWAYS parks & throws `parked`; soft errors
+//                  returned raw; on 200901 retry ONLY when iamConfirm succeeded
+//                  (failure keeps the ORIGINAL response, per spec).
+//   probe: false -> 401 throws expired; risk parks & throws parked; soft errors
+//                  throw softCoolError; retryIam controls 200901 retry.
+async function authFetchText(url, token, opts = {}, auth = null, client = null) {
   const method = opts.method ?? "GET"
   const body = opts.body
+  const probe = opts.probe === true
+  const retryIam = opts.retryIam !== false
   const headers = { ...accountHeaders(token, "application/json"), ...(opts.headers ?? {}) }
   if (body !== undefined && !("Content-Type" in headers)) headers["Content-Type"] = "application/json"
   const timeoutMs = opts.timeoutMs ?? 15_000
@@ -1105,53 +1210,63 @@ async function authFetchText(url, token, opts = {}, auth = null) {
     const text = await res.text().catch(() => "")
     return { res, text, payload: parseJsonSafe(text) }
   }
-  const judgeSoft = (got) => {
-    const { res, text } = got
-    if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
-    const risk = riskControl(text, res.status, !res.ok)
+  const guardPark = (got) => {
+    if (got.res.status === 401 && probe) return
+    if (got.res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
+    const allowPhrases = !(got.res.status >= 200 && got.res.status < 300) || hasErrorField(got.payload)
+    const risk = riskControl(got.text, got.res.status, allowPhrases)
     if (risk) {
-      parkAccount(risk, auth, token)
+      parkAccount(risk, auth, token, client)
       throw parked(riskMessage(auth, token))
     }
-    if (isModelServiceDenied(text)) throw softCoolError(recordSoftCool("model_denied", auth, token))
-    if (isEdge403(res.status, res.headers, text)) {
-      throw softCoolError(recordSoftCool("edge_403", auth, token, sanitizeVendorText(text, [stripBearer(token)], 120)))
+  }
+  const guardSoft = (got) => {
+    if (isModelServiceDenied(got.text, got.payload)) {
+      throw softCoolError(recordSoftCool("model_denied", auth, token, "", client))
+    }
+    if (isEdge403(got.res.status, got.res.headers, got.text, got.payload)) {
+      throw softCoolError(recordSoftCool("edge_403", auth, token, sanitizeVendorText(got.text, [stripBearer(token)], 120), client))
     }
   }
-  const soft0 = softCoolWindow(auth, token)
-  if (soft0) throw softCoolError(soft0)
+
+  // unconditional park pre-check (never blocks on softCool here)
+  if (parkedWindow(auth, token)) throw parked(riskMessage(auth, token))
+
   let got = await once()
-  // a probe can ask for soft errors to be left alone (returns raw reply instead)
-  if (!opts.classifySoft) {
-    // still enforce the 200901 retry, but leave non-soft statuses untouched
-    if (opts.retryIam !== false && needsIamConfirm(got.text, got.payload) && stripBearer(token)) {
-      await iamConfirm(token, auth).catch(() => false)
-      got = await once()
+  guardPark(got)
+  if (!probe) guardSoft(got)
+  if (retryIam && needsIamConfirm(got.text, got.payload) && stripBearer(token)) {
+    if (probe) {
+      try {
+        const ok = await iamConfirm(token, auth, client)
+        if (ok === true) {
+          const next = await once()
+          guardPark(next)
+          return next
+        }
+      } catch (e) {
+        if (e?.parked || e?.signIn) throw e
+      }
+      return got
     }
-    return got
-  }
-  judgeSoft(got)
-  if (opts.retryIam !== false && needsIamConfirm(got.text, got.payload) && stripBearer(token)) {
-    await iamConfirm(token, auth)
+    await iamConfirm(token, auth, client)
     got = await once()
-    judgeSoft(got)
+    guardPark(got)
+    guardSoft(got)
   }
   return got
 }
 
-// one renewal of the token pair: POST {authBase}/refresh with the refresh
-// token. The reply's data.access_token (any Bearer prefix stripped) is the
-// new access token, and an empty data.refresh_token keeps the old one
-// (agent2api call_refresh_api). A 429 starts a cooldown: the rate-limited
-// refresh endpoint is left alone until it passes (agent2api cools the
-// account; here a single shared flag is enough since renewals serialize).
-let refreshCooldownUntil = 0
+// one renewal of the token pair: refresh rate-limit cooldown is keyed by
+// refreshToken (per account), never one shared global flag.
+const refreshCooldowns = new Map()
 const REFRESH_COOLDOWN_MS = 10 * 60e3
 async function renewToken(refreshToken) {
   if (!refreshToken) throw expired("小浣熊登录态已过期且没有 refreshToken，请重新登录")
-  if (Date.now() < refreshCooldownUntil)
+  const coolUntil = refreshCooldowns.get(refreshToken) ?? 0
+  if (Date.now() < coolUntil)
     throw Object.assign(
-      new Error(`小浣熊刷新被限流，冷却中（${Math.ceil((refreshCooldownUntil - Date.now()) / 60e3)} 分钟后重试）`),
+      new Error(`小浣熊刷新被限流，冷却中（${Math.ceil((coolUntil - Date.now()) / 60e3)} 分钟后重试）`),
       { rateLimited: true },
     )
   const res = await fetch(`${authBase()}/refresh`, {
@@ -1161,7 +1276,7 @@ async function renewToken(refreshToken) {
     signal: AbortSignal.timeout(30_000),
   })
   if (res.status === 429) {
-    refreshCooldownUntil = Date.now() + REFRESH_COOLDOWN_MS
+    refreshCooldowns.set(refreshToken, Date.now() + REFRESH_COOLDOWN_MS)
     throw Object.assign(new Error("小浣熊刷新被限流（HTTP 429），10 分钟内不再尝试刷新"), { rateLimited: true })
   }
   const payload = await res.json().catch(() => null)
@@ -1779,15 +1894,10 @@ function normalizeThinking(body, model) {
 // ── the plugin ─────────────────────────────────────────────────────────────
 
 export async function RaccoonAuthPlugin({ client } = {}) {
-  // a park must outlive this process: magpie runs each CLI command in a fresh
-  // one, and probing a restricted account again is what extends its ban
-  parkPersister = (a, until, code) =>
-    client.auth.set({ path: { id: ID }, body: { ...a, restrictedUntil: until, restrictedCode: code } })
-  // a slow-start window clears the spent park from the record at the same time
-  slowPersister = (next) => client.auth.set({ path: { id: ID }, body: next })
-  // soft cooldowns (200114 / edge 403) persist under softCoolUntil/softCoolKind,
-  // separate from restrictedUntil/restrictedCode so no slow-start arms
-  softCoolPersister = (next) => client.auth.set({ path: { id: ID }, body: next })
+  // persisters are explicit `client` arguments (per instance), never module-level
+  // single slots that a second plugin instance could overwrite. Keep the
+  // latest constructed client only as a fallback for _internal.* direct calls.
+  defaultPersisterClient = client
   // a failed catalog fetch keeps what was last known instead of falling back
   // to the static list (a restricted account still lists every model)
   const applyCatalog = (models) => {
@@ -1830,18 +1940,22 @@ export async function RaccoonAuthPlugin({ client } = {}) {
   // is recorded so the next process does not hammer the endpoint (see below).
   const bindDevice = async (token, deviceId, auth) => {
     try {
-      const { res, text, payload } = await authFetchText(
+      const { res, payload } = await authFetchText(
         `${mainOrigin()}${EP_BIND_DEVICE}`,
         token,
-        { method: "POST", body: JSON.stringify(bindBody(deviceId)), headers: { "Content-Type": "application/json" }, timeoutMs: 20_000 },
+        { method: "POST", body: JSON.stringify(bindBody(deviceId)), headers: { "Content-Type": "application/json" }, timeoutMs: 20_000, retryIam: false },
         auth,
+        client,
       )
       if (res.status === 401) throw expired("小浣熊登录态已过期，请重新登录")
       if (!res.ok) return false
       return payload?.code == null || payload.code === 0
     } catch (e) {
+      // risk-control / sign-in failures MUST surface (account is parked or out);
+      // soft restrictions just skip this bind attempt without failing chat
+      if (e?.parked || e?.signIn) throw e
       if (e?.softCool) return false
-      throw e
+      return false
     }
   }
 
@@ -1862,15 +1976,15 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       // probe (a no-op for non-IAM tokens). The catch below decides what
       // surfaces: a park or an expired sign-in still throws, anything else
       // leaves the session alone.
-      await ensureWorkAgreement(token, a)
-      const got = await authFetchText(`${mainOrigin()}${EP_USER_INFO}`, token, { timeoutMs: 15_000, classifySoft: false }, a)
+      await ensureWorkAgreement(token, a, client)
+      const got = await authFetchText(`${mainOrigin()}${EP_USER_INFO}`, token, { timeoutMs: 15_000, probe: true }, a, client)
       const { res, text } = got
       // a 401 here is not a verdict: the chat call that follows renews the
       // token and retries, and this probe must not short-circuit that
       if (res.status !== 401) {
         const code = riskControl(text, res.status, !res.ok)
         if (code) {
-          parkAccount(code, a)
+          parkAccount(code, a, token, client)
           throw parked(riskMessage(a))
         }
       }
@@ -1917,7 +2031,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       if (a?.type !== "oauth" || !a.access) throw new SignedOut("小浣熊：未登录")
       // a park written by an earlier process still stands: do not touch
       // upstream (not even the refresh endpoint) until it expires
-      if (adoptPark(a)) throw parked(riskMessage(a))
+      if (adoptPark(a, client)) throw parked(riskMessage(a))
       let cur = a
       if (!cur.deviceId) {
         cur = { ...cur, deviceId: deviceIdOf(cur.access) }
@@ -1993,19 +2107,16 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     if (!/event-stream/i.test(type)) {
       return res.text().then((text) => {
         release()
-        try {
-          const answer = JSON.parse(text)
-          // only an error envelope is judged (see the SSE branch below)
-          if (answer && typeof answer === "object" && (answer.error || typeof answer.code === "number")) {
-            const code = riskControl(text, res.status, false)
-            if (code) parkAccount(code, auth)
-            if (isModelServiceDenied(text)) recordSoftCool("model_denied", auth, stripBearer(auth?.access ?? ""))
+        const answer = parseJsonSafe(text)
+        if (hasErrorField(answer) || (answer && typeof answer === "object" && answer.code != null)) {
+          const cls = classifyErrorEnvelope(res.status, res.headers, text, auth?.access, auth, client)
+          if (cls?.kind === "soft") {
+            return new Response(JSON.stringify({ error: { message: cls.message, code: cls.code, status: 429 } }), {
+              status: res.status, headers: { "content-type": "application/json" },
+            })
           }
-          if (answer && typeof answer === "object" && "model" in answer) answer.model = model
-          return new Response(JSON.stringify(answer), { status: res.status, headers: { "content-type": type || "application/json" } })
-        } catch {
-          return new Response(text, { status: res.status, headers: { "content-type": type } })
         }
+        return new Response(rewriteJsonModelText(text, model), { status: res.status, headers: { "content-type": type || "application/json" } })
       }, (e) => {
         release()
         throw e
@@ -2024,11 +2135,11 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           // only error envelopes are judged: a content frame may echo the
           // user's own text, and matching phrases there would ban a healthy
           // account over something the user typed
-          if (frame.error || typeof frame.code === "number") {
+          if (frame.error || frame.code != null || frame.providerCode != null || frame.provider_code != null) {
             const code = riskControl(data, 200, false)
-            if (code) parkAccount(code, auth)
-            if (isModelServiceDenied(data)) {
-              const cool = recordSoftCool("model_denied", auth, stripBearer(auth?.access ?? ""))
+            if (code) parkAccount(code, auth, stripBearer(auth?.access ?? ""), client)
+            if (isModelServiceDenied(data, frame)) {
+              const cool = recordSoftCool("model_denied", auth, stripBearer(auth?.access ?? ""), "", client)
               return "data: " + JSON.stringify({ error: { message: cool.message, code: "raccoon_model_service_denied", status: 429 } })
             }
           }
@@ -2040,9 +2151,11 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       } catch {}
       return text
     }
+    let activeReader = null
     const stream = new ReadableStream({
       async start(controller) {
         const reader = res.body.getReader()
+        activeReader = reader
         try {
           for (;;) {
             const { done, value } = await reader.read()
@@ -2061,6 +2174,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
         controller.close()
       },
       cancel() {
+        if (activeReader) activeReader.cancel().catch(() => {})
         release()
       },
     })
@@ -2114,8 +2228,9 @@ export async function RaccoonAuthPlugin({ client } = {}) {
         const { res, payload } = await authFetchText(
           `${mainOrigin()}${task.path}`,
           token,
-          { method: "POST", body: undefined, headers, timeoutMs: 20_000 },
+          { method: "POST", body: undefined, headers, timeoutMs: 20_000, retryIam: false },
           a,
+          client,
         )
         if (!res.ok || !payload || typeof payload !== "object" || (typeof payload.code === "number" && payload.code !== 0)) continue
         const data = payload.data ?? payload
@@ -2145,11 +2260,11 @@ export async function RaccoonAuthPlugin({ client } = {}) {
       // the RaccoonWork product agreement is confirmed before the day is read
       // (a no-op for non-IAM tokens); an expired sign-in still throws, any
       // other failure lands in triggerError and fails the check-in's report
-      await ensureWorkAgreement(token, a)
+      await ensureWorkAgreement(token, a, client)
       // the web session's own identity: the desktop-windows headers that used
       // to ride here made one web JWT claim to be a desktop client, which is
       // itself the "abnormal call" shape the gateway flags
-      setting = await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, undefined, a.deviceId, a)
+      setting = await getJSON(`${mainOrigin()}/api/web/office/v3/setting_info`, token, 20_000, undefined, a.deviceId, a, client)
     } catch (e) {
       if (e?.signIn === "expired") throw e
       triggerError = e?.message ?? String(e)
@@ -2165,9 +2280,10 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     const activeTasks = envOn("RACCOON_ONBOARDING_ON_CHECKIN")
       ? ONBOARDING_TASKS.filter((t) => !t.mobile || envOn("RACCOON_MOBILE_LOGIN_GRANT"))
       : []
-    if (activeTasks.length && !activeTasks.every((t) => a.onboardingGrants?.[t.key])) {
+    const settingFailed = triggerError != null
+    if (!settingFailed && activeTasks.length && !activeTasks.every((t) => a.onboardingGrants?.[t.key])) {
       const { ledger, claimed, points } = await claimOnboarding(a, activeTasks)
-      if (Object.values(ledger).length) {
+      if (JSON.stringify(ledger) !== JSON.stringify(a.onboardingGrants ?? {})) {
         const next = { ...a, onboardingGrants: ledger }
         await client.auth.set({ path: { id: ID }, body: next })
       }
@@ -2190,7 +2306,7 @@ export async function RaccoonAuthPlugin({ client } = {}) {
     let bills = null
     let billsError = null
     try {
-      bills = await getJSON(`${mainOrigin()}/api/web/points/v1/bills?paging.limit=20&paging.offset=0`, token, 25_000, undefined, a.deviceId, a)
+      bills = await getJSON(`${mainOrigin()}/api/web/points/v1/bills?paging.limit=20&paging.offset=0`, token, 25_000, undefined, a.deviceId, a, client)
     } catch (e) {
       if (e?.signIn === "expired") throw e
       billsError = e?.message ?? String(e)
@@ -2341,16 +2457,16 @@ export async function RaccoonAuthPlugin({ client } = {}) {
             } catch (e) {
               return errorResponse(e?.status ?? 400, String(e?.message ?? e))
             }
-            // both checks run before anything leaves the process: a parked or
-            // over-budget account must not spend a request on a 429 it already
-            // knows about. Both are keyed by the caller's own account, so a
-            // ban or a throttle on one account never answers for another.
+            // local throttle checks are READ-ONLY here (checkChatBudget); each
+            // real send() books its own upstream call via recordChatCall
             let preAuth = null
+            let preAuthReadOk = false
             try {
               preAuth = await getAuth()
+              preAuthReadOk = true
             } catch {}
             if (preAuth?.type === "oauth") {
-              if (adoptPark(preAuth)) return errorResponse(429, riskMessage(preAuth))
+              if (adoptPark(preAuth, client)) return errorResponse(429, riskMessage(preAuth))
               const soft0 = softCoolWindow(preAuth)
               if (soft0) {
                 const info = softCoolMessage(soft0)
@@ -2359,19 +2475,32 @@ export async function RaccoonAuthPlugin({ client } = {}) {
                   code: soft0.kind === "edge_403" ? "raccoon_edge_403" : "raccoon_model_service_denied",
                 })
               }
-              const admission = admitChat(preAuth, wire)
-              if (!admission.ok) return errorResponse(429, admission.message)
+              const admission = checkChatBudget(preAuth, wire)
+              if (!admission.ok) return errorResponse(429, admission.message, { retryAfter: admission.retryAfter })
             }
             let cred
             try {
               cred = await fresh(getAuth)
             } catch (e) {
               const status = e?.parked || e?.softCool ? 429 : e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502
-              return errorResponse(status, String(e?.message ?? e), e?.retryAfter != null ? { retryAfter: e.retryAfter } : {})
+              let ra = e?.retryAfter
+              if (e?.parked && ra == null) {
+                const src = preAuth?.access ? preAuth : null
+                const win = src ? parkedWindow(src) : null
+                if (win) ra = Math.max(1, Math.ceil((win.until - Date.now()) / 1000))
+              }
+              return errorResponse(status, String(e?.message ?? e), ra != null ? { retryAfter: ra } : {})
+            }
+            // if preAuth could not be read (or differed), never bypass local throttle:
+            // re-check on the fresh account
+            if (!preAuthReadOk) {
+              const admission = checkChatBudget(cred, wire)
+              if (!admission.ok) return errorResponse(429, admission.message, { retryAfter: admission.retryAfter })
             }
             // at most RACCOON_MAX_CONCURRENCY calls are in flight per process
             const release = await chatGate.acquire()
             const send = async () => {
+              recordChatCall(cred, wire, stripBearer(cred.access))
               try {
                 return await ask(stripBearer(cred.access), wire, init.signal, jwtSub(cred.access))
               } catch (e) {
@@ -2383,15 +2512,12 @@ export async function RaccoonAuthPlugin({ client } = {}) {
               release()
               return errorResponse(502, String(res?.message ?? res))
             }
-            // a 401 on a time-wise fresh token: renewed once, whatever it
-            // was, and asked again (agent2api refresh_access_token's force)
+            // a 401 on a time-wise fresh token: renewed once and asked again
             if (res.status === 401) {
               try {
                 await res.body?.cancel().catch(() => {})
                 cred = await locked(async () => {
                   const cur = await getAuth()
-                  // keep the pinned device: a renewal hands back a different
-                  // token, and the device must not change under the binding
                   const next = { ...cur, deviceId: cred.deviceId, ...(await renewOf(cur)) }
                   await client.auth.set({ path: { id: ID }, body: next })
                   return next
@@ -2406,79 +2532,65 @@ export async function RaccoonAuthPlugin({ client } = {}) {
                 return errorResponse(e instanceof SignedOut || e?.signIn === "expired" ? 401 : 502, String(e?.message ?? e))
               }
             }
-            // inspect non-SSE replies up front: risk control (200108/200109),
-            // IAM confirm (200901, once) or soft restriction (200114 / edge 403)
-            const type0 = res.headers.get("content-type") ?? ""
-            if (!res.ok || (/json/i.test(type0) && !/event-stream/i.test(type0))) {
-              let text = await res.text().catch(() => "")
-              if (text.length > 16384) text = text.slice(0, 16384)
-              // a 2xx JSON completion's content is the caller's own data: only
-              // check loose risk phrases on non-2xx replies or error envelopes
-              const isErrEnvelope = !res.ok || "error" in (parseJsonSafe(text) ?? {})
-              let code = riskControl(text, res.status, isErrEnvelope)
-              if (code) {
+            // ONE shared inspector for non-SSE / JSON replies, used on BOTH the
+            // first reply and the 200901 retry reply (never slices fullText!)
+            const inspectJsonReply = async (r) => {
+              const type = r.headers.get("content-type") ?? ""
+              const isJson = !r.ok || (/json/i.test(type) && !/event-stream/i.test(type))
+              if (!isJson) return { action: "stream" }
+              const fullText = await r.text().catch(() => "")
+              const cls = classifyErrorEnvelope(r.status, r.headers, fullText, cred.access, cred, client)
+              if (cls?.kind === "expired") {
                 release()
-                parkAccount(code, cred)
-                return errorResponse(429, riskMessage(cred), { retryAfter: 300 })
+                return { action: "return", response: errorResponse(401, cls.message) }
               }
-              if (needsIamConfirm(text)) {
-                await res.body?.cancel().catch(() => {})
-                try {
-                  await iamConfirm(cred.access, cred)
-                } catch (e) {
-                  release()
-                  if (e?.signIn === "expired") return errorResponse(401, String(e.message ?? e))
-                  return errorResponse(502, String(e?.message ?? e))
-                }
-                res = await send()
-                if (res instanceof Error) {
-                  release()
-                  return errorResponse(502, String(res?.message ?? res))
-                }
-                if (!res.ok || (/json/i.test(res.headers.get("content-type") ?? "") && !/event-stream/i.test(res.headers.get("content-type") ?? ""))) {
-                  text = (await res.text().catch(() => "")).slice(0, 16384)
-                  code = riskControl(text, res.status)
-                  if (code) {
-                    release()
-                    parkAccount(code, cred)
-                    return errorResponse(429, riskMessage(cred), { retryAfter: 300 })
-                  }
-                } else {
-                  // retry succeeded with a real stream/response
-                  return rewriteModel(res, chat.model, cred, release)
-                }
-              }
-              if (isModelServiceDenied(text)) {
+              if (cls?.kind === "park") {
                 release()
-                const cool = recordSoftCool("model_denied", cred, stripBearer(cred.access))
-                return errorResponse(429, cool.message, { retryAfter: cool.retryAfter, code: "raccoon_model_service_denied" })
+                return { action: "return", response: errorResponse(429, cls.message, { retryAfter: cls.retryAfter }) }
               }
-              if (isEdge403(res.status, res.headers, text)) {
+              if (cls?.kind === "soft") {
                 release()
-                const cool = recordSoftCool("edge_403", cred, stripBearer(cred.access), sanitizeVendorText(text, [stripBearer(cred.access)], 120))
-                return errorResponse(429, cool.message, { retryAfter: cool.retryAfter, code: "raccoon_edge_403" })
+                return { action: "return", response: errorResponse(429, cls.message, { retryAfter: cls.retryAfter, code: cls.code }) }
               }
-              if (!res.ok) {
+              if (needsIamConfirm(fullText)) return { action: "iam_retry" }
+              if (!r.ok) {
                 release()
-                const brief = sanitizeVendorText(text, [stripBearer(cred.access)], 300) || "无错误说明"
-                return errorResponse(res.status, `小浣熊上游返回 ${res.status}: ${brief}`)
+                const brief = sanitizeVendorText(fullText, [stripBearer(cred.access)], 300) || "无错误说明"
+                return { action: "return", response: errorResponse(r.status, `小浣熊上游返回 ${r.status}: ${brief}`) }
               }
-              // HTTP 200 + JSON completion envelope: rewrite its model name
-              // exactly like rewriteModel's non-SSE branch does
               release()
-              let outText = text
-              try {
-                const obj = JSON.parse(text)
-                if (obj && typeof obj === "object" && "model" in obj) {
-                  obj.model = chat.model
-                  outText = JSON.stringify(obj)
-                }
-              } catch {}
-              return new Response(outText, { status: res.status, headers: { "content-type": type0 || "application/json" } })
+              return {
+                action: "return",
+                response: new Response(rewriteJsonModelText(fullText, chat.model), { status: r.status, headers: { "content-type": type || "application/json" } }),
+              }
             }
-            // the permit is handed to the body: it is freed when the stream
-            // is read to the end (or cancelled), not when headers arrive
-            return rewriteModel(res, chat.model, cred, release)
+            const first = await inspectJsonReply(res)
+            if (first.action === "return") return first.response
+            if (first.action === "stream") return rewriteModel(res, chat.model, cred, release)
+            // 200901 on first reply: confirm once and retry once
+            try {
+              await iamConfirm(cred.access, cred, client)
+            } catch (e) {
+              release()
+              if (e?.signIn === "expired") return errorResponse(401, String(e.message ?? e))
+              if (e?.parked) {
+                const win = parkedWindow(cred, stripBearer(cred.access))
+                const ra = win ? Math.max(1, Math.ceil((win.until - Date.now()) / 1000)) : undefined
+                return errorResponse(429, String(e.message ?? e), ra != null ? { retryAfter: ra } : {})
+              }
+              return errorResponse(502, String(e?.message ?? e))
+            }
+            res = await send()
+            if (res instanceof Error) {
+              release()
+              return errorResponse(502, String(res?.message ?? res))
+            }
+            const second = await inspectJsonReply(res)
+            if (second.action === "return") return second.response
+            if (second.action === "stream") return rewriteModel(res, chat.model, cred, release)
+            // still 200901 after one confirm + retry: never loop, never pass error envelope as completion
+            release()
+            return errorResponse(403, "小浣熊 IAM 身份确认后仍返回 200901，请稍后重试或重新登录", { code: 200901 })
           },
         }
       },
@@ -2487,8 +2599,8 @@ export async function RaccoonAuthPlugin({ client } = {}) {
           const a = await fresh(getAuth)
           const token = stripBearer(a.access)
           const [points, entitlement] = await Promise.all([
-            getJSON(`${mainOrigin()}/api/web/points/v1/balance`, token, 20_000, undefined, a.deviceId, a),
-            getJSON(`${mainOrigin()}/api/web/auth/v1/entitlement_info`, token, 20_000, undefined, a.deviceId, a).catch(() => null),
+            getJSON(`${mainOrigin()}/api/web/points/v1/balance`, token, 20_000, undefined, a.deviceId, a, client),
+            getJSON(`${mainOrigin()}/api/web/auth/v1/entitlement_info`, token, 20_000, undefined, a.deviceId, a, client).catch(() => null),
           ])
           const daily = toInt(points?.daily_points)
           const available = toInt(points?.available_points)
@@ -2615,12 +2727,15 @@ export const _internal = {
   accountKey,
   throttleLimits,
   admitChat,
+  checkChatBudget,
+  recordChatCall,
+  classifyErrorEnvelope,
   estimateTokens,
   throttleSnapshot,
   advanceThrottleForTest: ageChatWindows,
   resetChatGate: () => chatGate.reset(),
   isIamToken,
-  parkForTest: (code, auth, token) => parkAccount(code, auth, token),
+  parkForTest: (code, auth, token, client) => parkAccount(code, auth, token, client),
   resetRiskControl: () => {
     // a fresh process starts with no parks, no slow-start windows and no
     // throttle history; the records on disk are what a later process adopts
@@ -2631,6 +2746,11 @@ export const _internal = {
     softParks.clear()
     poolBrakeUntil = 0
     workAgreedAt.clear()
+    workInflight.clear()
+    iamInflight.clear()
+    refreshCooldowns.clear()
+    sessions.clear()
+    defaultPersisterClient = null
   },
   renewWindow,
   stripBearer,

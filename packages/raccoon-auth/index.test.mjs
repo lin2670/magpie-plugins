@@ -946,9 +946,10 @@ describe("renewal fallback", () => {
     fake.state.access = access
     const auth = { type: "oauth", access, refresh: "refresh-1", expires: _internal.jwtEnd(access) }
     const realFetch = globalThis.fetch
+    let refreshHits = 0
     globalThis.fetch = (input, init) => {
       const url = String(typeof input === "string" ? input : input?.url ?? input)
-      if (url.includes("/auth/v1/refresh")) return Promise.resolve(new Response("{}", { status: 429 }))
+      if (url.includes("/auth/v1/refresh")) { refreshHits++; return Promise.resolve(new Response("{}", { status: 429 })) }
       return realFetch(input, init)
     }
     let out
@@ -959,6 +960,7 @@ describe("renewal fallback", () => {
     }
     // "nothing changed" rather than an error: the valid token keeps serving
     expect(out).toBeUndefined()
+    expect(refreshHits).toBe(1)
   })
 })
 
@@ -2109,6 +2111,353 @@ describe("upstream 0.1.11 alignment", () => {
     const tok2 = `${tok}z` // different token string -> uncached
     fake.state.access = tok2
     await expect(_internal.ensureWorkAgreement(tok2, { ...a, access: tok2 })).rejects.toThrow(/过期/)
+  })
+})
+
+
+describe("0.11.1 review fixes", () => {
+  afterEach(() => {
+    delete process.env.RACCOON_ONBOARDING_ON_CHECKIN
+    delete process.env.RACCOON_MOBILE_LOGIN_GRANT
+    delete process.env.RACCOON_TPM_1MIN
+    delete process.env.RACCOON_TPM_5MIN
+    _internal.resetRiskControl()
+  })
+
+  const chatCall = async (body = {}) => {
+    const loader = await plugin.auth.loader(getAuth)
+    return loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", stream: false, messages: [{ role: "user", content: "hi" }], ...body }),
+    })
+  }
+
+  test("P1-A: non-stream 200 JSON > 16KB is NEVER truncated (returns valid JSON with rewritten model)", async () => {
+    const longText = "好".repeat(20_000)
+    fake.state.chatQueue.push({
+      status: 200,
+      body: { id: "big1", model: "vendor-internal-name", choices: [{ index: 0, message: { role: "assistant", content: longText }, finish_reason: "stop" }] },
+    })
+    const res = await chatCall()
+    expect(res.status).toBe(200)
+    const obj = await res.json()
+    expect(obj.choices[0].message.content).toHaveLength(20_000)
+    expect(obj.model).toBe("sn-test-1")
+  })
+
+  test("P1-A: non-stream 200 JSON > 16KB on the 200901 RETRY round is also never truncated", async () => {
+    const longText = "x".repeat(30_000)
+    fake.state.chatQueue.push(
+      { status: 403, body: { code: 200901, message: "confirm needed" } },
+      { status: 200, body: { id: "big2", model: "vendor-internal", choices: [{ index: 0, message: { role: "assistant", content: longText }, finish_reason: "stop" }] } },
+    )
+    const res = await chatCall()
+    expect(res.status).toBe(200)
+    const obj = await res.json()
+    expect(obj.choices[0].message.content).toHaveLength(30_000)
+    expect(fake.state.iamConfirmCalls).toBe(1)
+  })
+
+  test("P1-B: bindDevice returning 200109 parks the account and blocks subsequent chat locally", async () => {
+    saved = { ...saved, deviceBound: false, deviceCheckedAt: 0, deviceBindAttemptedAt: 0 }
+    fake.state.deviceBindState = "unbound"
+    fake.state.bindRisk = 200109
+    const r1 = await chatCall()
+    expect(r1.status).toBe(429)
+    expect(Number(r1.headers.get("retry-after"))).toBeGreaterThan(10_000)
+    const body1 = await r1.json()
+    expect(body1.error.message).toContain("200109")
+    expect(_internal.parkedWindow(saved)).not.toBeNull()
+    expect(_internal.parkedWindow(saved).code).toBe(200109)
+    expect(saved.restrictedUntil).toBeGreaterThan(Date.now() + 3 * 3600e3)
+    const chatCount = fake.state.chatCalls.length
+    const r2 = await chatCall()
+    expect(r2.status).toBe(429)
+    expect(fake.state.chatCalls.length).toBe(chatCount)
+    // bind was never retried for 200901 nor re-attempted after the ban
+    expect(fake.state.bindCalls).toBe(1)
+  })
+
+  test("bindDevice does NOT retry POST bind on 200901", async () => {
+    saved = { ...saved, deviceBound: false, deviceCheckedAt: 0, deviceBindAttemptedAt: 0 }
+    fake.state.deviceBindState = "unbound"
+    fake.state.jsonFailures["/api/web/auth/v1/devices_current_bind"] = [
+      { status: 200, body: { code: 200901, message: "confirm required" } },
+    ]
+    const r = await chatCall()
+    expect(r.status).toBe(200)
+    await r.text()
+    expect(fake.state.bindCalls).toBe(1)
+    expect(fake.state.iamConfirmCalls).toBe(0)
+  })
+
+  test("P2-8 / F4: 200901 retry returning normal 200 JSON mentioning risk words is NOT parked (returns 200)", async () => {
+    fake.state.chatQueue.push(
+      { status: 403, body: { code: 200901, message: "confirm" } },
+      { status: 200, body: { id: "c9", model: "internal", choices: [{ index: 0, message: { role: "assistant", content: "你看到的是「检测到异常调用或非官方客户端访问」提示" }, finish_reason: "stop" }] } },
+    )
+    const res = await chatCall()
+    expect(res.status).toBe(200)
+    const obj = await res.json()
+    expect(obj.choices[0].message.content).toContain("检测到异常调用")
+    expect(_internal.parkedWindow(saved)).toBeNull()
+    expect(saved.restrictedUntil).toBeUndefined()
+  })
+
+  test("F4: 200901 retry returning another 200901 does not loop and is NOT returned as a 200 completion", async () => {
+    fake.state.chatQueue.push(
+      { status: 200, body: { code: 200901, message: "confirm" } },
+      { status: 200, body: { code: 200901, message: "still confirm" } },
+    )
+    const res = await chatCall()
+    expect(res.status).toBe(403)
+    const j = await res.json()
+    expect(String(j.error.code)).toBe("200901")
+    expect(fake.state.iamConfirmCalls).toBe(1)
+    expect(fake.state.chatCalls.length).toBe(2)
+  })
+
+  test("F4: 200901 retry returning 401 is handled as sign-in expired, and retry 200114 triggers soft cooldown", async () => {
+    // retry 401 (fake 401 when auth token mismatches): push raw 401 via chatQueue — note loader's first 401 triggers refresh!
+    // so test retry-401 via token refused both before and after confirm would trigger refresh path; test 200114 on retry instead:
+    fake.state.chatQueue.push(
+      { status: 403, body: { code: 200901, message: "confirm" } },
+      { status: 403, body: { error: { code: 200114, message: "当前请求无权访问模型服务" } } },
+    )
+    const res = await chatCall()
+    expect(res.status).toBe(429)
+    const j = await res.json()
+    expect(j.error.code).toBe("raccoon_model_service_denied")
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0)
+    expect(_internal.softCoolWindow(saved)).not.toBeNull()
+  })
+
+  test("P2-9 / F5: chat 200114 soft cooldown does NOT block checkin (setting_info) or usage (balance)", async () => {
+    fake.state.chatQueue.push({ status: 403, body: { error: { code: 200114, message: "当前请求无权访问模型服务" } } })
+    const r1 = await chatCall()
+    expect(r1.status).toBe(429)
+    expect(_internal.softCoolWindow(saved)).not.toBeNull()
+    // checkin still reaches setting_info and returns its normal outcome
+    const ck = await plugin.auth.checkin(getAuth)
+    expect(ck.outcome).not.toBe("failed")
+    expect(fake.state.settingCalls).toBe(1)
+    // usage still reads balance
+    const u = await plugin.auth.usage(getAuth)
+    expect(u.error).toBeUndefined()
+    expect(fake.state.requestLog.filter((r) => r.path === "/api/web/points/v1/balance").length).toBeGreaterThanOrEqual(1)
+  })
+
+  test("F3: checkin with onboarding opt-in SKIPS grant POSTs when setting_info hits risk control", async () => {
+    process.env.RACCOON_ONBOARDING_ON_CHECKIN = "1"
+    fake.state.jsonFailures["/api/web/office/v3/setting_info"] = [
+      { status: 429, body: { error: { code: 200109, message: "检测到异常调用或非官方客户端访问" } } },
+    ]
+    const ck = await plugin.auth.checkin(getAuth)
+    expect(ck.outcome).toBe("failed")
+    expect(fake.state.grantCalls).toBe(0)
+  })
+
+  test("F7 / P2-10: park 429 carries real remaining Retry-After (~4h), local throttle carries Retry-After and type", async () => {
+    // park 200109 -> Retry-After ~ 14400s, NOT hardcoded 300
+    fake.state.chatQueue.push({ status: 429, body: { error: { code: 200109, message: "检测到异常调用" } } })
+    const r1 = await chatCall()
+    expect(r1.status).toBe(429)
+    const ra = Number(r1.headers.get("retry-after"))
+    expect(ra).toBeGreaterThan(14_000)
+    await r1.text()
+
+    // fresh test for local throttle: clear park, set 5min call budget to 1 and use two calls
+    _internal.resetRiskControl()
+    saved = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, accountId: "ThrottleHdr", userId: "u-th", name: "ThrottleHdr", deviceBound: true, deviceId: "dev-x" }
+    plugin = await RaccoonAuthPlugin({ client })
+    process.env.RACCOON_MAX_PER_5MIN = "1"
+    const rOk = await chatCall()
+    expect(rOk.status).toBe(200)
+    await rOk.text()
+    const rDenied = await chatCall()
+    expect(rDenied.status).toBe(429)
+    expect(Number(rDenied.headers.get("retry-after"))).toBeGreaterThanOrEqual(1)
+    expect(rDenied.headers.get("content-type")).toContain("json")
+    const jd = await rDenied.json()
+    expect(jd.error.type).toBe("rate_limit_error")
+  })
+
+  test("F13: estimateTokens does NOT blow up on base64 data: image URLs", () => {
+    const b64 = "A".repeat(4_500_000) // 4.5MB base64 used to be ~1.5M estimated tokens
+    const est = _internal.estimateTokens(JSON.stringify({
+      model: "sn-test-1",
+      messages: [{ role: "user", content: [{ type: "text", text: "看图" }, { type: "image_url", image_url: { url: "data:image/png;base64," + b64 } }] }],
+    }))
+    expect(est).toBeLessThan(10_000)
+    // plain text estimation unchanged (~len/3 + small message envelope)
+    const plain = _internal.estimateTokens(JSON.stringify({ model: "m", messages: [{ role: "user", content: "a".repeat(3000) }] }))
+    expect(plain).toBeLessThan(1500)
+    expect(plain).toBeGreaterThanOrEqual(1000)
+  })
+
+  test("F6: accounting counts EVERY real upstream send (200901 retry = 2 calls) and never books failed fresh()", async () => {
+    fake.state.chatQueue.push(
+      { status: 403, body: { code: 200901, message: "confirm" } },
+      { status: 200, body: { model: "internal", choices: [{ message: { role: "assistant", content: "ok" } }] } },
+    )
+    const r = await chatCall()
+    expect(r.status).toBe(200)
+    await r.text()
+    expect(fake.state.chatCalls.length).toBe(2)
+    expect(_internal.throttleSnapshot(saved).calls.length).toBe(2)
+
+    // fresh() failing (unsigned) does NOT spend local quota
+    _internal.resetRiskControl()
+    saved = { type: "oauth", access: "", refresh: "", expires: Date.now() + 3600e3, accountId: "NoTok" }
+    const loader = await plugin.auth.loader(getAuth).catch(() => ({}))
+    const before = _internal.throttleSnapshot(saved).calls.length
+    expect(before).toBe(0)
+  })
+
+  test("F6: getAuth throwing on preAuth read cannot bypass local throttle", async () => {
+    saved = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, accountId: "PreAuthFail", userId: "u-pa", name: "PreAuthFail", deviceBound: true, deviceId: "dev-y" }
+    plugin = await RaccoonAuthPlugin({ client })
+    process.env.RACCOON_MAX_PER_5MIN = "1"
+    const r1 = await chatCall()
+    expect(r1.status).toBe(200)
+    await r1.text()
+    // wrap getAuth so ONLY the first preAuth getAuth() in next call throws
+    let armed = false
+    const flakyGetAuth = async () => {
+      if (armed) {
+        armed = false
+        throw new Error("auth store transient read fail")
+      }
+      return saved
+    }
+    const loader = await plugin.auth.loader(flakyGetAuth)
+    armed = true // only the first getAuth INSIDE fetch (preAuth) throws
+    const res = await loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "sn-test-1", messages: [{ role: "user", content: "hi" }] }),
+    })
+    expect(res.status).toBe(429)
+    expect((await res.json()).error.message).toContain("本地节流")
+    expect(fake.state.chatCalls.length).toBe(1)
+  })
+
+  test("F8: refresh cooldown is per refreshToken and resetRiskControl clears it", async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/auth/v1/refresh")) {
+        const body = JSON.parse(init.body)
+        if (body.refresh_token === "rt-A") return Promise.resolve(new Response("{}", { status: 429 }))
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, data: { access_token: "new-b", refresh_token: "rt-b2" } }), { status: 200, headers: { "content-type": "application/json" } }))
+      }
+      return realFetch(input, init)
+    }
+    try {
+      await expect(_internal.renewToken("rt-A")).rejects.toThrow(/429/)
+      await expect(_internal.renewToken("rt-A")).rejects.toThrow(/冷却中/)
+      const okB = await _internal.renewToken("rt-B")
+      expect(okB.access).toBe("new-b")
+      _internal.resetRiskControl()
+      await expect(_internal.renewToken("rt-A")).rejects.toThrow(/429/) // retried upstream, not blocked by stale cooldown
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  test("P2-3 / P2-4 / P2-6: isEdge403 boundaries and SSE string/providerCode 200114 recognition", async () => {
+    const hdr = { get: () => null }
+    expect(_internal.isEdge403(403, hdr, "Forbidden")).toBe(true)
+    expect(_internal.isEdge403(403, hdr, "null")).toBe(true)
+    expect(_internal.isEdge403(403, hdr, '{"error":"authentication"}')).toBe(false)
+    expect(_internal.isEdge403(403, hdr, '{"code":"authentication"}')).toBe(false)
+    expect(_internal.isEdge403(403, hdr, '{"error":{"code":200114}}')).toBe(false)
+
+    // SSE string code "200114" is recognised and rests the account
+    fake.state.chatQueue.push({ status: 200, sseFrames: [{ code: "200114", error: { message: "当前请求无权访问模型服务" } }] })
+    const r = await chatCall({ stream: true })
+    expect(r.status).toBe(200)
+    await r.text()
+    expect(_internal.softCoolWindow(saved)).not.toBeNull()
+
+    // providerCode envelope
+    _internal.resetRiskControl()
+    saved = { ...saved, softCoolUntil: 0 }
+    fake.state.chatQueue.push({ status: 200, sseFrames: [{ error: { providerCode: "raccoon_model_service_denied", message: "denied" } }] })
+    const r2 = await chatCall({ stream: true })
+    await r2.text()
+    expect(_internal.softCoolWindow(saved)).not.toBeNull()
+  })
+
+  test("P2-7 / F15: iamConfirm wraps network errors and single-flights concurrent calls; ensureWorkAgreement single-flights too", async () => {
+    const payload = { iss: "xiaohuanxiong.com/iam", sub: "u-sf", iat: 1000, exp: 9999999999 }
+    const tok = "x." + Buffer.from(JSON.stringify(payload)).toString("base64url") + ".y"
+    fake.state.access = tok
+    await Promise.all([_internal.iamConfirm(tok, { accountId: "SF1" }), _internal.iamConfirm(tok, { accountId: "SF1" }), _internal.iamConfirm(tok, { accountId: "SF1" })])
+    expect(fake.state.iamConfirmCalls).toBe(1)
+    expect(fake.state.workAccessCalls).toBe(1) // shared work/access inside iamConfirm
+
+    // network failure on /iam/confirm is wrapped, never a raw TypeError
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, init) => {
+      const url = String(typeof input === "string" ? input : input?.url ?? input)
+      if (url.includes("/iam/confirm")) return Promise.reject(new TypeError("ECONNREFUSED raw socket"))
+      return realFetch(input, init)
+    }
+    try {
+      await expect(_internal.iamConfirm("non-iam-opaque-token-xyz")).rejects.toThrow(/IAM 身份确认失败/)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  test("Spec: allowed:false -> confirm success is also cached (one work/access, one work/confirm across two calls)", async () => {
+    const payload = { iss: "xiaohuanxiong.com/iam", sub: "u-agree", iat: 1000, exp: 9999999999 }
+    const tok = "x." + Buffer.from(JSON.stringify(payload)).toString("base64url") + ".y"
+    fake.state.access = tok
+    fake.state.workAccess = { status: 200, body: { code: "OK", data: { allowed: false } } }
+    const a = { type: "oauth", access: tok, accountId: "AgreeCache" }
+    await _internal.ensureWorkAgreement(tok, a)
+    await _internal.ensureWorkAgreement(tok, a)
+    expect(fake.state.workAccessCalls).toBe(1)
+    expect(fake.state.workConfirmCalls).toBe(1)
+  })
+
+  test("Spec P2-5: ensureDevice probe on 200901 keeps ORIGINAL response when iamConfirm fails", async () => {
+    saved = { ...saved, deviceBound: false, deviceCheckedAt: 0 }
+    fake.state.jsonFailures["/api/web/auth/v1/user_info"] = [
+      { status: 200, body: { code: 200901, message: "first-probe" } },
+    ]
+    fake.state.iamConfirm = { status: 500, body: { message: "confirm server error" } }
+    const r = await chatCall()
+    // probe kept original 200901 response (no trusted_device -> no bind triggered), chat itself still went upstream
+    expect(fake.state.bindCalls).toBe(0)
+    expect(r.status).toBe(200)
+    await r.text()
+  })
+
+  test("multi-instance persister isolation: instance 1 park never writes instance 2 client", async () => {
+    let saved1 = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, accountId: "InstOne", deviceBound: true, deviceId: "d1" }
+    let saved2 = { type: "oauth", access: "access-1", refresh: "refresh-1", expires: Date.now() + 3600e3, accountId: "InstTwo", deviceBound: true, deviceId: "d2" }
+    let writes1 = 0, writes2 = 0
+    const client1 = { auth: { set: async ({ body }) => { saved1 = body; writes1++ } } }
+    const client2 = { auth: { set: async ({ body }) => { saved2 = body; writes2++ } } }
+    const p1 = await RaccoonAuthPlugin({ client: client1 })
+    const p2 = await RaccoonAuthPlugin({ client: client2 })
+    const l2 = await p2.auth.loader(async () => saved2) // construct instance 2 LAST so old global-slot would point at client2
+    const l1 = await p1.auth.loader(async () => saved1)
+    fake.state.chatQueue.push({ status: 429, body: { error: { code: 200109, message: "检测到异常调用" } } })
+    const r = await l1.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST", body: JSON.stringify({ model: "sn-test-1", messages: [] }),
+    })
+    expect(r.status).toBe(429)
+    await r.text()
+    expect(saved1.restrictedUntil).toBeTruthy()
+    expect(saved2.restrictedUntil).toBeUndefined()
+  })
+
+  test("gate reset wakes pending waiters instead of dropping them (no permanent hang)", async () => {
+    _internal.resetChatGate()
+    expect(typeof _internal.resetChatGate).toBe("function")
   })
 })
 

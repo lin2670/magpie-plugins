@@ -52,6 +52,7 @@ export function fakeRaccoon() {
     bindCalls: 0,
     bindBodies: [],
     bindStatus: 200,
+    bindRisk: 0,
     grantAfterSetting: true,
     grantedToday: false,
     // setting_info's daily_point_claim as the vendor answers it since
@@ -113,6 +114,7 @@ export function fakeRaccoon() {
       state.bindCalls = 0
       state.bindBodies = []
       state.bindStatus = 200
+      state.bindRisk = 0
       state.riskBody = "检测到异常调用或非官方客户端访问，账号已临时限制使用"
       state.grantAfterSetting = true
       state.grantedToday = false
@@ -209,7 +211,11 @@ export function fakeRaccoon() {
         return replyOf(state.iamConfirm)
       }
 
+
       if (state.jsonFailures[url.pathname]?.length) {
+        // still bump route counters for instrumented endpoints so a failed/200901
+        // attempt on bind/user_info/setting_info is visible in those counters
+        if (url.pathname === "/api/web/auth/v1/devices_current_bind") state.bindCalls++
         return replyOf(state.jsonFailures[url.pathname].shift())
       }
 
@@ -304,6 +310,7 @@ export function fakeRaccoon() {
 
       if (url.pathname === "/api/web/auth/v1/devices_current_bind") {
         state.bindCalls++
+        if (state.bindRisk) return json(429, { error: { code: state.bindRisk, message: state.riskBody, type: "rate_limit_error" } })
         state.bindBodies.push(await req.json().catch(() => ({})))
         if (state.bindStatus >= 400) return json(state.bindStatus, { code: 400, message: "bind refused" })
         state.deviceBindState = "bound"
