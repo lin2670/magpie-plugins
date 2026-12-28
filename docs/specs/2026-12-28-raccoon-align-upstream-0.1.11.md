@@ -167,8 +167,8 @@
   - 不带测试环境变量直调默认 `https://www.xiaohuanxiong.com` + `v1.3.0` 非流式 `chat/completions`：HTTP 200（约 1.5s），正常返回内容；`checkin`（`RaccoonElizabeth`）320ms 返回 `outcome: "captcha"`（今日尚未手动领分），未请求任何 `/login/points/grant`。
   - `plugin-auth.json` 确认无探针写入的 `softCool*` / `restrictedUntil` 残留；临时探针文件已全部删除。
 - **发布与换回 npm 产物（2026-12-28 用户指令「先本机安装测试后再提交推送发布」）**：
-  - 发布前复验：本地路径 spec、109 pass / 0 fail；网关对未勾选模型（）返回 magpie 自身的 permission_error 403（与插件无关），换已勾选  网关返回 HTTP 200。
-  - git：提交 （仅含 raccoon 5 文件 + 本 spec，未裹挟仓库其它改动），已推送 master（）。
-  - npm：官方源  返回 ，约 170 秒后官方源可查 ，请求 npmmirror 同步后  亦返回 。
-  - 换装：备份  后  + ；当前  spec = ，已安装  版本 = 。
-  - 换装重启网关后真机验证： +  流式请求返回 HTTP 200（1.13s），正常收到  帧与 （因  被思考 token 用完）。
+  - 发布前复验：本地路径 spec、109 pass / 0 fail；网关对未勾选模型（`sn-glm-5-3-flash`）返回 magpie 自身的 permission_error 403（与插件无关），换已勾选 `raccoon/sn-kimi-k3-2-flash` 网关返回 HTTP 200。
+  - git：提交 `82acb45 raccoon 0.11.0: align with agent2api 0.1.11`（仅含 raccoon 5 文件 + 本 spec，未裹挟仓库其它改动），已推送 master（`fc4d2cd..82acb45`）。
+  - npm：官方源 `npm publish --registry=https://registry.npmjs.org` 返回 `+ magpie-raccoon-auth@0.11.0`，约 170 秒后官方源可查 `0.11.0`，请求 npmmirror 同步后 npmmirror 亦返回 `0.11.0`。
+  - 换装：备份 `plugins.json.bak-before-npm011-<时间戳>` 后执行 `magpie plugin rm <本地路径>` 与 `magpie plugin add npm:magpie-raccoon-auth@0.11.0`；当前 `plugins.json` spec = `magpie-raccoon-auth@0.11.0`，已安装 `package.json` 版本 = `0.11.0`。
+  - 换装重启网关后真机验证：`raccoon/sn-kimi-k3-2-flash` + `reasoning_effort: low` 流式请求返回 HTTP 200（1.13s），正常收到 `chatcmpl-` 帧与 `finish_reason: "length"`（因 `max_tokens:16` 被思考 token 用完）。
