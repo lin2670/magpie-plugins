@@ -5,6 +5,24 @@
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
 
+// one queued fake reply: { status, body (object|string), headers, sseFrames }
+function replyOf(item) {
+  if (!item) return null
+  const h = { ...(item.headers ?? {}) }
+  if (Array.isArray(item.sseFrames)) {
+    h["content-type"] = h["content-type"] || "text/event-stream"
+    return new Response(sse(item.sseFrames), { status: item.status ?? 200, headers: h })
+  }
+  if (typeof item.body === "string") {
+    h["content-type"] = h["content-type"] || "text/plain"
+    return new Response(item.body, { status: item.status ?? 200, headers: h })
+  }
+  if (Object.keys(h).some((k) => k.toLowerCase() === "content-type")) {
+    return new Response(JSON.stringify(item.body ?? {}), { status: item.status ?? 200, headers: h })
+  }
+  return json(item.status ?? 200, item.body ?? {})
+}
+
 const sse = (frames) => frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("") + "data: [DONE]\n\n"
 
 const beijingNow = () => new Date(Date.now() + 8 * 3600e3).toISOString()
@@ -57,6 +75,17 @@ export function fakeRaccoon() {
     workConfirmCalls: 0,
     workConfirmHeaders: [],
     workConfirmBodies: [],
+    // POST /api/web/auth/v1/iam/confirm (body is `{}`, success code is numeric 0)
+    iamConfirm: { status: 200, body: { code: 0 } },
+    iamConfirmCalls: 0,
+    iamConfirmHeaders: [],
+    iamConfirmBodies: [],
+    // FIFO overrides: chatQueue items are consumed one per chat call;
+    // jsonFailures maps a pathname to an array of queued replies consumed
+    // before the normal route handler
+    chatQueue: [],
+    jsonFailures: {},
+    grantMethods: [],
     // every route the plugin asked, in order ({ path, method }): lets a test
     // assert that the agreement check went out before the call that follows it
     requestLog: [],
@@ -99,6 +128,13 @@ export function fakeRaccoon() {
       state.workConfirmCalls = 0
       state.workConfirmHeaders = []
       state.workConfirmBodies = []
+      state.iamConfirm = { status: 200, body: { code: 0 } }
+      state.iamConfirmCalls = 0
+      state.iamConfirmHeaders = []
+      state.iamConfirmBodies = []
+      state.chatQueue = []
+      state.jsonFailures = {}
+      state.grantMethods = []
       state.requestLog = []
       state.grantedFirstLogin = new Set()
       state.grantCalls = 0
@@ -166,6 +202,17 @@ export function fakeRaccoon() {
         return json(state.workConfirm.status, state.workConfirm.body)
       }
 
+      if (url.pathname === "/api/web/auth/v1/iam/confirm") {
+        state.iamConfirmCalls++
+        state.iamConfirmHeaders.push(Object.fromEntries(req.headers))
+        state.iamConfirmBodies.push(await req.text().catch(() => ""))
+        return replyOf(state.iamConfirm)
+      }
+
+      if (state.jsonFailures[url.pathname]?.length) {
+        return replyOf(state.jsonFailures[url.pathname].shift())
+      }
+
       if (url.pathname === "/api/web/llm/v2/chat/completions") {
         state.chatInFlight++
         state.maxChatInFlight = Math.max(state.maxChatInFlight, state.chatInFlight)
@@ -174,6 +221,7 @@ export function fakeRaccoon() {
         const body = await req.json().catch(() => ({}))
         state.chatCalls.push({ auth, body })
         state.chatHeaders.push(Object.fromEntries(req.headers))
+        if (state.chatQueue.length) return replyOf(state.chatQueue.shift())
         if (body.stream === false)
           return json(200, { id: "c1", model: "internal-1", choices: [{ index: 0, message: { role: "assistant", content: "你好" }, finish_reason: "stop" }] })
         return new Response(
@@ -212,6 +260,7 @@ export function fakeRaccoon() {
       // (desktop and mobile are two separate grants), refused forever after
       if (url.pathname === "/api/web/desktop/v1/login/points/grant" || url.pathname === "/api/web/mobile/v1/login/points/grant") {
         state.grantCalls++
+        state.grantMethods.push(req.method)
         if (state.grantedFirstLogin.has(url.pathname)) return json(200, { code: 0, data: { granted: false } })
         state.grantedFirstLogin.add(url.pathname)
         return json(200, { code: 0, data: { granted: true, popup: { source: "login", points: 3000, expire_at: "2027-01-01" } } })

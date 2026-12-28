@@ -300,7 +300,7 @@ describe("client identity", () => {
     // the two fields the gateway judges "official client" by
     expect(h["x-client-channel"]).toBe("official")
     expect(h["x-client-name"]).toBe("@raccoon/office-desktop")
-    expect(h["x-client-version"]).toBe("v1.2.9")
+    expect(h["x-client-version"]).toBe("v1.3.0")
     expect(h["x-client-platform"]).toMatch(/^desktop-/)
     expect(h["x-stainless-lang"]).toBe("python")
     expect(h["x-stainless-runtime"]).toBe("CPython")
@@ -1131,22 +1131,46 @@ describe("catalog under a park", () => {
 })
 
 describe("checkin", () => {
-  test("triggers the grant and reads it back as claimed", async () => {
+  afterEach(() => {
+    delete process.env.RACCOON_ONBOARDING_ON_CHECKIN
+    delete process.env.RACCOON_MOBILE_LOGIN_GRANT
+  })
+
+  test("by default checkin never touches first-login grants and reads the day as claimed", async () => {
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
-    // the daily 6000 from the bills plus the two one-time first-login grants
-    // (3000 each) swept on this first check-in
-    expect(result.credit).toBe(6000 + 6000)
-    expect(result.message).toContain("+6000")
-    expect(result.message).toContain("新手奖励")
+    expect(result.credit).toBe(6000)
+    expect(result.message).not.toContain("新手奖励")
     expect(fake.state.settingCalls).toBe(1)
-    expect(fake.state.grantCalls).toBe(2)
+    expect(fake.state.grantCalls).toBe(0)
+    expect(saved.onboardingGrants).toBeUndefined()
+  })
+
+  test("RACCOON_ONBOARDING_ON_CHECKIN=1 opts desktop's POST grant in (mobile stays off unless its own flag)", async () => {
+    process.env.RACCOON_ONBOARDING_ON_CHECKIN = "1"
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(9000)
+    expect(result.message).toContain("新手奖励")
+    expect(fake.state.grantCalls).toBe(1)
+    expect(fake.state.grantMethods).toEqual(["POST"])
+    const paths = fake.state.requestLog.filter((r) => r.path.includes("/login/points/grant")).map((r) => r.path)
+    expect(paths).toEqual(["/api/web/desktop/v1/login/points/grant"])
     expect(saved.onboardingGrants?.desktop_login_grant).toBeTruthy()
-    expect(saved.onboardingGrants?.mobile_login_grant).toBeTruthy()
+    expect(saved.onboardingGrants?.mobile_login_grant).toBeUndefined()
+
+    // with mobile opt-in as well, mobile is a POST too and settles once
+    process.env.RACCOON_MOBILE_LOGIN_GRANT = "1"
+    saved = { ...saved, onboardingGrants: {} }
+    fake.state.grantedFirstLogin.clear()
+    const r2 = await plugin.auth.checkin(getAuth)
+    expect(r2.credit).toBe(12000)
+    expect(fake.state.grantMethods).toEqual(["POST", "POST", "POST"])
   })
 
   test("a settled ledger is never asked again", async () => {
-    saved = { ...saved, onboardingGrants: { desktop_login_grant: 1, mobile_login_grant: 1 } }
+    process.env.RACCOON_ONBOARDING_ON_CHECKIN = "1"
+    saved = { ...saved, onboardingGrants: { desktop_login_grant: 1 } }
     const result = await plugin.auth.checkin(getAuth)
     expect(result.outcome).toBe("claimed")
     expect(result.credit).toBe(6000)
@@ -1154,6 +1178,7 @@ describe("checkin", () => {
   })
 
   test("a refused grant endpoint leaves its key unsettled and the check-in standing", async () => {
+    process.env.RACCOON_ONBOARDING_ON_CHECKIN = "1"
     const realFetch = globalThis.fetch
     globalThis.fetch = (input, init) => {
       const url = typeof input === "string" ? input : String(input?.url ?? input)
@@ -1256,16 +1281,29 @@ describe("checkin with hand-claimed credits", () => {
     expect(billsAsked).toBe(0)
   })
 
-  test("the first-login grants still ride along and say the credits wait", async () => {
+  test("with opt-in, a first-login grant still says the credits wait", async () => {
+    process.env.RACCOON_ONBOARDING_ON_CHECKIN = "1"
+    try {
+      fake.state.claim = claimable()
+      const result = await plugin.auth.checkin(getAuth)
+      expect(result.outcome).toBe("claimed")
+      // desktop only (3000); the day's 300 are not among them
+      expect(result.credit).toBe(3000)
+      expect(result.message).toContain("新手奖励")
+      expect(result.message).toContain("待领取")
+      expect(fake.state.grantCalls).toBe(1)
+      expect(saved.onboardingGrants?.desktop_login_grant).toBeTruthy()
+    } finally {
+      delete process.env.RACCOON_ONBOARDING_ON_CHECKIN
+    }
+  })
+
+  test("without opt-in (the default), claimable credits read captcha and never ask grant endpoints", async () => {
     fake.state.claim = claimable()
     const result = await plugin.auth.checkin(getAuth)
-    expect(result.outcome).toBe("claimed")
-    // the two one-time grants, 3000 each; the day's 300 are not among them
-    expect(result.credit).toBe(6000)
-    expect(result.message).toContain("新手奖励")
+    expect(result.outcome).toBe("captcha")
     expect(result.message).toContain("待领取")
-    expect(fake.state.grantCalls).toBe(2)
-    expect(saved.onboardingGrants?.desktop_login_grant).toBeTruthy()
+    expect(fake.state.grantCalls).toBe(0)
   })
 
   test("a first-login grant already paid still says the credits wait", async () => {
@@ -1347,6 +1385,8 @@ describe("usage", () => {
 })
 
 describe("IAM work agreement", () => {
+  // ensureWorkAgreement now caches an allowed agreement per token for 10 min
+  afterEach(() => _internal.resetRiskControl())
   // a fresh IAM token on every call (the fake's auth gate compares the bearer)
   const iamJwt = () => {
     const now = Date.now()
@@ -1387,7 +1427,7 @@ describe("IAM work agreement", () => {
     expect(fake.state.workAccessCalls).toBe(1)
     const h = fake.state.workAccessHeaders[0]
     expect(h["x-client-name"]).toBe("raccoon-work")
-    expect(h["x-client-version"]).toBe("v1.2.9")
+    expect(h["x-client-version"]).toBe("v1.3.0")
     expect(h["accept-language"]).toBe("zh")
     expect(h["x-raccoon-language"]).toBe("zh")
     expect(h["authorization"]).toBe(`Bearer ${access}`)
@@ -1395,7 +1435,8 @@ describe("IAM work agreement", () => {
     expect(log.indexOf(WORK_ACCESS)).toBeLessThan(log.indexOf("/api/web/office/v3/setting_info"))
 
     // ensureDevice (a fresh plugin + an unbound session): the agreement is
-    // asked before user_info
+    // asked before user_info (clear the 10-minute workAccess cache for the new token)
+    _internal.resetRiskControl()
     fake.state.reset()
     const deviceAccess = iamJwt()
     fake.state.access = deviceAccess
@@ -1439,7 +1480,7 @@ describe("IAM work agreement", () => {
       expect(fake.state.workConfirmBodies[0]).toBe("")
       const h = fake.state.workConfirmHeaders[0]
       expect(h["x-client-name"]).toBe("raccoon-work")
-      expect(h["x-client-version"]).toBe("v1.2.9")
+      expect(h["x-client-version"]).toBe("v1.3.0")
       expect(h["accept-language"]).toBe("zh")
       expect(h["x-raccoon-language"]).toBe("zh")
       // the check still came before setting_info
@@ -1857,6 +1898,217 @@ describe("thinking levels", () => {
     expect(body.raccoon_thinking_level).toBe("level_5")
     expect(body.reasoning_effort).toBeUndefined()
     expect(body.extra_body).toEqual({ keep: 1 })
+  })
+})
+
+describe("upstream 0.1.11 alignment", () => {
+  const chatOnce = async (model = "sn-test-1") => {
+    const loader = await plugin.auth.loader(getAuth)
+    return loader.fetch(`${fake.url}/api/web/llm/v2/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model, stream: true, messages: [{ role: "user", content: "hi" }] }),
+    })
+  }
+
+  test("default version and origin helpers align with upstream (v1.3.0, www override respected)", () => {
+    expect(_internal.clientHeaders("tok")["X-Client-Version"]).toBe("v1.3.0")
+  })
+
+  test("200114 returns 429 with Retry-After, rests the account locally, never refreshes and never arms pool brake", async () => {
+    fake.state.chatQueue.push({
+      status: 403,
+      body: { error: { code: 200114, message: "当前请求无权访问模型服务", type: "invalid_request_error" } },
+    })
+    const r1 = await chatOnce()
+    expect(r1.status).toBe(429)
+    expect(Number(r1.headers.get("retry-after"))).toBeGreaterThanOrEqual(290)
+    expect(Number(r1.headers.get("retry-after"))).toBeLessThanOrEqual(300)
+    const body1 = await r1.json()
+    expect(body1.error.code).toBe("raccoon_model_service_denied")
+    expect(body1.error.message).toContain("200114")
+    expect(body1.error.message).not.toContain("延长封禁")
+    expect(fake.state.chatCalls.length).toBe(1)
+    expect(fake.state.refreshCalls).toBe(0)
+    expect(saved.softCoolUntil).toBeGreaterThan(Date.now() + 290_000)
+    expect(saved.softCoolKind).toBe("model_denied")
+    // soft cool never writes the 200109 park fields
+    expect(saved.restrictedUntil).toBeUndefined()
+
+    // second call is answered locally from softParks — zero upstream traffic
+    const r2 = await chatOnce()
+    expect(r2.status).toBe(429)
+    await r2.text()
+    expect(fake.state.chatCalls.length).toBe(1)
+
+    // another account on the same process is NOT cooled by this account's 200114
+    const other = { ...saved, accountId: "OtherAccount", softCoolUntil: 0 }
+    const loader = await plugin.auth.loader(getAuth)
+    const origAuth = saved
+    saved = other
+    try {
+      const r3 = await chatOnce()
+      expect(r3.status).toBe(200)
+      await r3.text()
+      expect(fake.state.chatCalls.length).toBe(2)
+    } finally {
+      saved = origAuth
+    }
+    // pool brake is NOT armed by 200114: another healthy account keeps per5=40
+    expect(_internal.throttleLimits({ accountId: "FreshB" }).per5).toBe(40)
+  })
+
+  test("exponential backoff on repeated 200114 caps at 1800s", () => {
+    const auth = { accountId: "CapTest" }
+    for (let i = 1; i <= 6; i++) {
+      const cool = _internal.recordSoftCool("model_denied", auth, "")
+      const sec = Math.round((cool.until - Date.now()) / 1000)
+      const expected = Math.min(1800, 300 * 2 ** (i - 1))
+      expect(Math.abs(sec - expected)).toBeLessThanOrEqual(1)
+    }
+  })
+
+  test("edge 403 (x-tt-system-error or HTML page) is recognised, cooled 60s and HTML/JWT are sanitized", async () => {
+    const jwtInHtml = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSIsImF1ZCI6InB1YmxpYyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    fake.state.chatQueue.push({
+      status: 403,
+      body: `<html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>403 Forbidden</h1><p>Bearer ${jwtInHtml}</p></body></html>`,
+      headers: { "content-type": "text/html" },
+    })
+    const r1 = await chatOnce()
+    expect(r1.status).toBe(429)
+    const ra = Number(r1.headers.get("retry-after"))
+    expect(ra).toBeGreaterThanOrEqual(55)
+    expect(ra).toBeLessThanOrEqual(60)
+    const j1 = await r1.json()
+    expect(j1.error.code).toBe("raccoon_edge_403")
+    expect(j1.error.message).not.toContain("<script>")
+    expect(j1.error.message).not.toContain("alert(1)")
+    expect(j1.error.message).not.toContain(jwtInHtml)
+
+    // x-tt-system-error header on a non-empty non-JSON body also counts
+    fake.state.chatQueue.push({ status: 403, body: "denied", headers: { "x-tt-system-error": "3", "content-type": "text/plain" } })
+    const r2 = await chatOnce()
+    expect(r2.status).toBe(429)
+    expect((await r2.json()).error.code).toBe("raccoon_edge_403")
+  })
+
+  test("a 403 carrying a real business code is NOT misclassified as edge 403", async () => {
+    fake.state.chatQueue.push({ status: 403, body: { code: "FORBIDDEN_CUSTOM", message: "no access to this model tier" } })
+    const r = await chatOnce()
+    expect(r.status).toBe(403)
+    const j = await r.json()
+    expect(j.error.message).toContain("no access to this model tier")
+    expect(_internal.softCoolWindow(saved)).toBeNull()
+  })
+
+  test("200901 on chat triggers one iam/confirm (body {}, X-Raccoon-Language) and one retry", async () => {
+    fake.state.chatQueue.push({ status: 403, body: { code: 200901, message: "identity confirm required" } })
+    const res = await chatOnce()
+    expect(res.status).toBe(200)
+    const txt = await res.text()
+    expect(txt).toContain("data:")
+    expect(fake.state.iamConfirmCalls).toBe(1)
+    expect(fake.state.iamConfirmBodies).toEqual(["{}"])
+    const h = fake.state.iamConfirmHeaders[0]
+    expect(h["x-raccoon-language"]).toBe("zh")
+    expect(h["x-client-name"]).toBe("raccoon-work")
+    expect(h["x-client-version"]).toBe("v1.3.0")
+    // chat asked twice: once before confirm, once after
+    expect(fake.state.chatCalls.length).toBe(2)
+  })
+
+  test("200901 repeating after confirm is NOT retried a second time", async () => {
+    fake.state.chatQueue.push(
+      { status: 403, body: { code: 200901, message: "identity confirm required" } },
+      { status: 403, body: { code: 200901, message: "identity confirm required" } },
+    )
+    const res = await chatOnce()
+    expect(res.status).toBe(403)
+    await res.text()
+    expect(fake.state.iamConfirmCalls).toBe(1)
+    expect(fake.state.chatCalls.length).toBe(2)
+  })
+
+  test("200109 is never treated as 200901: parks the account with no iam/confirm", async () => {
+    fake.state.chatQueue.push({ status: 429, body: { error: { code: 200109, message: "检测到异常调用或非官方客户端访问" } } })
+    const res = await chatOnce()
+    expect(res.status).toBe(429)
+    expect((await res.json()).error.message).toContain("200109")
+    expect(fake.state.iamConfirmCalls).toBe(0)
+    expect(fake.state.chatCalls.length).toBe(1)
+  })
+
+  test("200901 on getJSON (setting_info) and user_info each confirm and retry once", async () => {
+    fake.state.jsonFailures["/api/web/office/v3/setting_info"] = [
+      { status: 200, body: { code: 200901, message: "confirm first" } },
+    ]
+    const out = await plugin.auth.checkin(getAuth)
+    expect(out.outcome).toBe("claimed")
+    expect(fake.state.iamConfirmCalls).toBe(1)
+    expect(fake.state.settingCalls).toBe(1) // only the retry reached normal handler
+
+    // user_info (ensureDevice probe) also retries after 200901
+    fake.state.iamConfirmCalls = 0
+    fake.state.jsonFailures["/api/web/auth/v1/user_info"] = [
+      { status: 200, body: { code: 200901, message: "confirm first" } },
+    ]
+    saved = { ...saved, deviceBound: false, deviceCheckedAt: 0 }
+    await chatOnce()
+    expect(fake.state.iamConfirmCalls).toBe(1)
+  })
+
+  test("200901 in usage() getJSON balance triggers one iam/confirm", async () => {
+    fake.state.jsonFailures["/api/web/points/v1/balance"] = [
+      { status: 200, body: { code: 200901, message: "confirm first" } },
+    ]
+    const u = await plugin.auth.usage(getAuth)
+    expect(u).toBeTruthy()
+    expect(fake.state.iamConfirmCalls).toBe(1)
+  })
+
+  test("in-band SSE 200114 records soft cooldown so the next call is blocked locally", async () => {
+    fake.state.chatQueue.push({
+      status: 200,
+      sseFrames: [{ error: { code: 200114, message: "当前请求无权访问模型服务" } }],
+    })
+    const r1 = await chatOnce()
+    expect(r1.status).toBe(200)
+    const text = await r1.text()
+    expect(text).toContain("raccoon_model_service_denied")
+    expect(_internal.softCoolWindow(saved)).not.toBeNull()
+    const before = fake.state.chatCalls.length
+    const r2 = await chatOnce()
+    expect(r2.status).toBe(429)
+    await r2.text()
+    expect(fake.state.chatCalls.length).toBe(before)
+  })
+
+  test("pool brake halves short windows on 200108/200109 for other accounts, not tpmDaily", () => {
+    const base = _internal.throttleLimits({ accountId: "HealthyB" })
+    expect(base.per5).toBe(40)
+    _internal.parkForTest(200109, { type: "oauth", accountId: "UnluckyA" }, "")
+    const during = _internal.throttleLimits({ accountId: "HealthyB" })
+    expect(during.per5).toBe(20)
+    expect(during.per30).toBe(60)
+    expect(during.tpm1).toBe(1_500_000)
+    expect(during.tpmDaily).toBe(base.tpmDaily)
+    _internal.resetRiskControl()
+  })
+
+  test("ensureWorkAgreement caches allowed:true per token for 10 minutes", async () => {
+    const payload = { iss: "xiaohuanxiong.com/iam", sub: "u-cache", iat: 1000, exp: 9999999999 }
+    const tok = `x.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.y`
+    fake.state.access = tok
+    const a = { type: "oauth", access: tok, accountId: "CacheAcct" }
+    await _internal.ensureWorkAgreement(tok, a)
+    await _internal.ensureWorkAgreement(tok, a)
+    expect(fake.state.workAccessCalls).toBe(1)
+    // non-2xx / failure does not cache: flip to an expired workAccess
+    fake.state.workAccess = { status: 401, body: { code: "AUTH_TOKEN_EXPIRED" } }
+    await expect(_internal.ensureWorkAgreement(tok, a)).resolves.toBeUndefined() // cached still skips
+    const tok2 = `${tok}z` // different token string -> uncached
+    fake.state.access = tok2
+    await expect(_internal.ensureWorkAgreement(tok2, { ...a, access: tok2 })).rejects.toThrow(/过期/)
   })
 })
 
