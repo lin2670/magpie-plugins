@@ -8,7 +8,7 @@
   - 通用身份子句改写来源：`b7b08a0`（2026-11-29，`prompt.rs`），v0.1.6 未再改。
   - 社区实证：`magpie-community/plugins` `packages/autoclaw` 0.2.42（`7e3d615f`）、0.2.44（`ad9d272f`）、0.2.45（`c5521333`）+ 0.2.46（`2872b50d`）。
   - 本地只读上游副本：`D:/Desktop/AI/Agent/.scratch/recon/Agent2Providers`（只准 `git show`/`git log` 查对象库，禁止 checkout / merge / 改工作区）。
-- 状态：**已实施（0.11.0，2026-12-31，离线测试、独立评审与真机验证通过；未 commit / 未推送 / 未发 npm / 未换装）**
+- 状态：**已实施（0.11.0，2026-12-31，已推送 GitHub、发布 npm 并换装 magpie，安装后真机验证通过）**
 
 ## Comments
 
@@ -272,4 +272,24 @@ const readableCardStatus = (card) => {
 **真机未覆盖项与账号现状提醒**：
 
 - 真机 CN 账号共 4 个，其 access token 在本任务开始时均已过期约 7 小时，且 refresh 接口实测返回 `code=400000 用户未登录`（说明其存储的 refresh token 在服务端已失效/被顶掉）。因此 **0.11.0 的 CN 聊天 200 端到端未在真机跑到**（CN 的 401 强刷 → `expired` 已由离线测试覆盖，CN refresh `400000` → `expired` 已真机实证）。这 4 个国内账号需要在 magpie 中重新登录（短信/导入/粘贴 token）后才恢复可用。
-- npm 发布、`magpie plugin` 换装与安装后真机复测：未执行，等待用户逐步批准。
+- npm 发布、`magpie plugin` 换装与安装后真机复测：已由用户于 2026-12-31 批准并完成，记录见 §10。
+
+## 10. 发布与安装记录（2026-12-31）
+
+- 代码与规格提交：`1d97b84`（`autoclaw: align with upstream 0.1.6 renewal failure semantics and identity rewriting`，9 个文件）。根 `README.md` 按授权边界未提交（含其他会话未提交 WIP，且引用了尚未入 git 的 `docs/README.md`；本地工作区已保留 0.11.0 改动）。
+- GitHub 推送：以 `gh auth token` 直连 `github.com`（`-c http.sslVerify=false`）快进推送 `master` 成功；`gh api repos/lin2670/magpie-plugins/commits/master` 核实远端 SHA 为 `1d97b8432691ba96b30061e6884fdb59e01f7826`，并已同步本地 `refs/remotes/origin/master`。
+- npm 发布：`npm publish --registry https://registry.npmjs.org` → `+ magpie-autoclaw-cn-auth@0.11.0`。registry 版本时间戳 `time["0.11.0"] = 2026-12-31T10:52:53.406Z`（本次从 publish 返回到 `latest` 生效耗时约 5 分钟，非历史的约 1 分钟）。另发现裸 tarball URL 在传播窗口被 Cloudflare 边缘缓存了 404（`cache-control: public, max-age=300`），带 `?nocache=` 参数绕过缓存打源站已是 200（72836 字节），裸 URL 直到缓存满 300s 过期后才变 200。
+- 换装备份：`~/.config/magpie/plugins.json.bak-before-autoclaw-011-20261231-185311` 与 `plugin-auth.json.bak-before-autoclaw-011-20261231-185311`。换装前 spec 为 `magpie-autoclaw-cn-auth@0.10.0`，账号 4 CN + 2 INTL。
+- 换装过程与一次失败处理：
+  - `magpie plugin rm "magpie-autoclaw-cn-auth@0.10.0"` 成功（`RM_EXIT=0`）。
+  - 首次 `magpie plugin add magpie-autoclaw-cn-auth@0.11.0` 失败（`ADD_EXIT=1`）：magpie 内调的 `bun add` 读取 `~/.npmrc` 的默认 `registry=https://registry.npmmirror.com`，npmmirror 尚未同步 0.11.0 报 `No version matching "0.11.0" found`。
+  - 未修改用户 `.npmrc`，仅在单次命令环境变量注入 `NPM_CONFIG_REGISTRY=https://registry.npmjs.org` 与 `npm_config_registry=https://registry.npmjs.org` 重新执行 `magpie plugin add magpie-autoclaw-cn-auth@0.11.0` → exit 0（`✓ added magpie-autoclaw-cn-auth@0.11.0`），恢复后全程未留下插件缺失状态。
+- 安装后核对：`magpie plugin list --json` → loaded spec 为 `magpie-autoclaw-cn-auth@0.11.0`、`provides: ["autoclaw", "autoclaw-intl"]`；providers 中 `autoclaw` 4 个账号、`autoclaw-intl` 2 个账号（6 个原样保留）。运行中的 magpie 网关热加载了 0.11.0，未重启系统服务。
+- 安装后网关真机测试（`http://127.0.0.1:3425/v1/chat/completions`）：
+
+| 路由与请求 | 结果 |
+|---|---|
+| `autoclaw/glm-5.3`（非流式小请求） | **HTTP 401**（换装前同路由实测为 **502**），消息 `AutoClaw 国内版: AutoClaw 登录态已失效，请重新登录（用户未登录，请重新登录）`；`X-Magpie-Sign-In` 响应头被宿主按契约剥除；`usage.jsonl` 记录 `provider: autoclaw, model: glm-5.3, status: 401` |
+| `autoclaw-intl/glm-5.3`（system 含中文前缀 + `You are Grok 4.7 released by xAI.`，非流式） | **HTTP 200**，回复正文 `"ok"`，模型名回写 `autoclaw-intl/glm-5.3`；`usage.jsonl` 记录 `provider: autoclaw-intl, model: glm-5.3, status: 200` |
+
+- 遗留提醒：4 个国内账号因上游已拒绝其 refresh token（`code 400000`），现已被 0.11.0 如实标为登录失效（401）；需在 magpie 中重新登录（短信/导入/粘贴 token）后才恢复使用。
