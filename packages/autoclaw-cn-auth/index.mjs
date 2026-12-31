@@ -316,6 +316,12 @@ const newDeviceId = () => randomBytes(32).toString("hex")
 
 class SignedOut extends Error {}
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
+const isAuthError = (e) =>
+  e?.signIn === "expired" ||
+  e?.httpStatus === 401 ||
+  e?.upstreamCode === 401 ||
+  (e?.upstreamCode != null && AUTH_EXPIRED_CODES.has(e.upstreamCode))
+const isAuthCode = (code) => code === 401 || (code != null && AUTH_EXPIRED_CODES.has(code))
 const errorResponse = (status, message) =>
   new Response(JSON.stringify({ error: { message } }), { status, headers: { "content-type": "application/json" } })
 
@@ -399,6 +405,7 @@ async function userapiRequest(method, path, { token = "", body, timeoutMs = REQU
     const err = new Error(`AutoClaw 接口返回 HTTP ${res.status}${payload?.msg ? `：${payload.msg}` : ""}`)
     // the retired-route check lives on the caller (task-complete 404/410)
     err.httpStatus = res.status
+    err.upstreamCode = codeOf(payload)
     throw err
   }
   if (!payload || typeof payload !== "object") throw new Error("AutoClaw 接口返回了无法解析的内容")
@@ -463,7 +470,12 @@ async function checkinCardRequest(method, path, { token = "", body, timeoutMs = 
   }
   if (res.status === 401) throw expired("AutoClaw 登录态已失效，请重新登录")
   const payload = await res.json().catch(() => null)
-  if (!res.ok) throw new Error(`AutoClaw 接口返回 HTTP ${res.status}${payload?.msg ? `：${payload.msg}` : ""}`)
+  if (!res.ok) {
+    const err = new Error(`AutoClaw 接口返回 HTTP ${res.status}${payload?.msg ? `：${payload.msg}` : ""}`)
+    err.httpStatus = res.status
+    err.upstreamCode = codeOf(payload)
+    throw err
+  }
   if (!payload || typeof payload !== "object") throw new Error("AutoClaw 接口返回了无法解析的内容")
   return payload
 }
@@ -494,8 +506,16 @@ const positiveDays = (v) => {
 // server day is still behind the Beijing day: the claim must wait for it.
 // Transport errors throw (the caller degrades to "no card").
 async function readCheckinCard(token, region = CN_REGION) {
-  const payload = await checkinCardRequest("GET", CHECKIN_CARD_PATH, { token }, region)
-  if (codeOf(payload) !== 0) return null
+  let payload
+  try {
+    payload = await checkinCardRequest("GET", CHECKIN_CARD_PATH, { token }, region)
+  } catch (e) {
+    if (isAuthError(e)) throw expired("AutoClaw 登录态已失效，请重新登录")
+    throw e
+  }
+  const code = codeOf(payload)
+  if (isAuthCode(code)) throw expired("AutoClaw 登录态已失效，请重新登录")
+  if (code !== 0) return null
   const data = payload?.data ?? {}
   const bizDate = String(data?.biz_date ?? "").trim()
   if (!validIsoDay(bizDate)) return null
@@ -544,10 +564,13 @@ async function readCardAfterWrite(token, region = CN_REGION) {
   }
 }
 
-// only a visible, day-turned card is an answer; hidden / unreadable / not yet
-// turned reads say nothing about the claim (the reference `verify_after_claim`)
-const readableCardStatus = (card) =>
-  card && card.visible && !card.dayNotTurned ? String(card.status ?? "").toLowerCase() : ""
+// a claimed status is also an answer when `card_visible` is omitted by the
+// server; hidden unclaimed / unreadable / not yet turned reads say nothing
+const readableCardStatus = (card) => {
+  if (!card || card.dayNotTurned) return ""
+  const status = String(card.status ?? "").toLowerCase()
+  return card.visible || status === "claimed" ? status : ""
+}
 
 // after a `success` claim, read the card back (once, plus one 800 ms retry while
 // it still reads unclaimed): the card, not the write response, says what landed.
@@ -858,24 +881,38 @@ async function renewTokens(a, region = CN_REGION) {
   if (!refresh) throw expired("AutoClaw 登录态没有 refreshToken，无法续期（请重新登录）")
   const body = { refresh_token: refresh, source_id: "autoclaw" }
   if (a?.deviceId) body.device_id = a.deviceId
-  let payload = await userapiRequest("POST", "/userapi/v1/refresh", { token: access, body }, region)
+  const postRefresh = async (path) => {
+    try {
+      return await userapiRequest("POST", path, { token: access, body }, region)
+    } catch (e) {
+      if (isAuthError(e)) throw expired("AutoClaw 登录态已失效，请重新登录")
+      throw e
+    }
+  }
+  let payload = await postRefresh("/userapi/v1/refresh")
   if (codeOf(payload) === REFRESH_FALLBACK_CODE) {
-    payload = await userapiRequest("POST", "/userapi/v1/agent-refresh", { token: access, body }, region)
+    payload = await postRefresh("/userapi/v1/agent-refresh")
   }
   const code = codeOf(payload)
   const data = payload?.data ?? {}
   const nextAccess = stripBearer(data.access_token)
   if (code !== 0 || !nextAccess) {
-    const unauthorized = code === 401 || code === 410_000
+    const unauthorized = isAuthCode(code)
     const reason = String(payload?.msg ?? payload?.message ?? "服务器未返回新 token")
     throw unauthorized
       ? expired(`AutoClaw 登录态已失效，请重新登录（${reason}）`)
       : new Error(`AutoClaw token 刷新失败 code=${code ?? "null"} msg=${reason}`)
   }
+  const nextRefresh = stripBearer(data.refresh_token) || refresh
+  const nextTokenExp = jwtEnd(nextAccess)
+  const unchanged = nextAccess === access && nextRefresh === refresh
+  if ((nextTokenExp > 0 && nextTokenExp <= Date.now()) || (unchanged && nextTokenExp === 0)) {
+    throw expired("AutoClaw 续期返回了已过期或无法确认有效期的旧凭据，请重新登录")
+  }
   return {
     access: nextAccess,
-    refresh: stripBearer(data.refresh_token) || refresh,
-    expires: jwtEnd(nextAccess) || toNum(a?.expires) || 0,
+    refresh: nextRefresh,
+    expires: nextTokenExp || toNum(a?.expires) || 0,
   }
 }
 
@@ -1788,9 +1825,118 @@ function stripReasoningFields(body) {
   }
 }
 
+const AGENT_IDENTITY_VERBS = [
+  "powered by ",
+  "built on ",
+  "built by ",
+  "created by ",
+  "developed by ",
+  "made by ",
+  "trained by ",
+  "released by ",
+]
+
+const AGENT_ROLE_WORDS = [
+  "agent",
+  "assistant",
+  "model",
+  "ai",
+  "llm",
+  "bot",
+  "copilot",
+  "grok",
+  "claude",
+  "gpt",
+  "gemini",
+  "deepseek",
+  "qwen",
+  "kimi",
+  "codex",
+]
+
+const isAsciiAlnum = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+const isWordByte = (code) => isAsciiAlnum(code) || code === 95
+const isIdentityTokenChar = (ch) => {
+  const code = ch.charCodeAt(0)
+  return isAsciiAlnum(code) || ch === "-" || ch === "_" || ch === "." || ch === "'"
+}
+const startsWithIgnoreAsciiCase = (text, prefix, pos) =>
+  pos + prefix.length <= text.length && findIgnoreAsciiCase(text.slice(pos, pos + prefix.length), prefix) === 0
+
+function findSentenceEnd(text, start) {
+  for (let idx = start; idx < text.length; idx++) {
+    if (text[idx] === "." && (idx + 1 >= text.length || !isAsciiAlnum(text.charCodeAt(idx + 1)))) {
+      return [idx + 1, true]
+    }
+  }
+  return [text.length, false]
+}
+
+function matchAgentIdentityTail(after) {
+  let pos = 0
+  let words = 0
+  let hasRole = false
+  for (;;) {
+    while (pos < after.length && (after[pos] === " " || after[pos] === "\t")) pos += 1
+    if (words > 0 && pos < after.length && after[pos] === ",") {
+      pos += 1
+      while (pos < after.length && (after[pos] === " " || after[pos] === "\t")) pos += 1
+    }
+    if (words === 0 || hasRole) {
+      for (const verb of AGENT_IDENTITY_VERBS) {
+        if (startsWithIgnoreAsciiCase(after, verb, pos)) {
+          const [end, period] = findSentenceEnd(after, pos + verb.length)
+          return { end, period }
+        }
+      }
+    }
+    if (words >= 8 || pos >= after.length) return null
+    const wordStart = pos
+    while (pos < after.length && isIdentityTokenChar(after[pos])) pos += 1
+    if (pos === wordStart) return null
+    const word = after.slice(wordStart, pos).replace(/\.+$/, "").toLowerCase()
+    if (AGENT_ROLE_WORDS.includes(word)) hasRole = true
+    words += 1
+  }
+}
+
+// Upstream `prompt.rs` general identity clause (b7b08a0), using JS string
+// indices throughout so non-ASCII prefixes never shift the offsets.
+function rewriteAgentIdentityClause(text) {
+  const prefix = "you are "
+  let out = ""
+  let emitFrom = 0
+  let cursor = 0
+  let changed = false
+  for (;;) {
+    const rel = findIgnoreAsciiCase(text.slice(cursor), prefix)
+    if (rel == null) break
+    const start = cursor + rel
+    if (start > 0 && isWordByte(text.charCodeAt(start - 1))) {
+      cursor = start + prefix.length
+      continue
+    }
+    let lineEnd = start
+    while (lineEnd < text.length && text[lineEnd] !== "\r" && text[lineEnd] !== "\n") lineEnd += 1
+    const after = text.slice(start + prefix.length, lineEnd)
+    const hit = matchAgentIdentityTail(after)
+    if (hit) {
+      const clauseEnd = start + prefix.length + hit.end
+      out += text.slice(emitFrom, start) + (hit.period ? "You are a helpful coding assistant." : "You are a helpful coding assistant")
+      emitFrom = clauseEnd
+      cursor = clauseEnd
+      changed = true
+      continue
+    }
+    cursor = start + prefix.length
+  }
+  if (!changed) return text
+  return out + text.slice(emitFrom)
+}
+
 function rewriteIdentities(text) {
   for (const [from, to] of FOREIGN_IDENTITIES) text = replaceAllIgnoreAsciiCase(text, from, to)
-  return text
+  return rewriteAgentIdentityClause(text)
 }
 
 // the 406 hint: the proxy refuses a request with an empty body, so the reason
@@ -2741,7 +2887,8 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
       provider: ID,
       refreshLead: REFRESH_LEAD,
       async refresh(auth) {
-        if (auth?.type !== "oauth" || !auth.refresh) return undefined
+        if (auth?.type !== "oauth") return undefined
+        if (!auth.refresh) throw expired("AutoClaw 登录态没有 refreshToken，无法续期（请重新登录）")
         return locked(() => renewOf(auth))
       },
       async loader(getAuth) {
@@ -2848,16 +2995,27 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
           let isV2 = false
           try {
             const v2 = await userapiRequest("GET", WALLETS_PATH, { token }, region)
-            if (codeOf(v2) === 0 && Array.isArray(v2?.data?.wallets)) {
+            const v2Code = codeOf(v2)
+            if (isAuthCode(v2Code)) throw expired(`积分接口拒绝了当前登录（code ${v2Code}），请重新登录该账号`)
+            if (v2Code === 0 && Array.isArray(v2?.data?.wallets)) {
               walletsPayload = v2
               isV2 = true
             }
           } catch (e) {
             if (e?.signIn === "expired") throw e
+            if (isAuthError(e)) throw expired("积分接口拒绝了当前登录，请重新登录该账号")
           }
           if (!walletsPayload) {
-            const legacy = await userapiRequest("GET", LEGACY_WALLETS_PATH, { token }, region)
-            if (codeOf(legacy) !== 0) throw new Error(`积分查询返回异常 code=${codeOf(legacy) ?? "null"}`)
+            let legacy
+            try {
+              legacy = await userapiRequest("GET", LEGACY_WALLETS_PATH, { token }, region)
+            } catch (e) {
+              if (isAuthError(e)) throw expired("积分接口拒绝了当前登录，请重新登录该账号")
+              throw e
+            }
+            const legacyCode = codeOf(legacy)
+            if (isAuthCode(legacyCode)) throw expired(`积分接口拒绝了当前登录（code ${legacyCode}），请重新登录该账号`)
+            if (legacyCode !== 0) throw new Error(`积分查询返回异常 code=${legacyCode ?? "null"}`)
             walletsPayload = legacy
           }
           const data = walletsPayload?.data ?? {}
@@ -2911,19 +3069,23 @@ export async function makeAutoClawPlugin(region, { client } = {}) {
           // the check-in row only expresses state (used stays 0). The desktop
           // card stacks with the task reward, so its daily amount joins the
           // row: task done + card claimed → 「今日已签 ✓ +500」.
-          const cardCounts = card?.visible === true
+          const cardCounts = card?.visible === true || card?.status === "claimed"
           const cardTaken = cardCounts && (card.status === "claimed" || card.claimed > 0)
           const reward = (signin ? signin.reward : 0) + (cardCounts ? Math.max(0, card.dailyAmount) : 0)
           if (signin || cardCounts || taskRetired) {
             // with no task info the card alone decides the state (a 300 card
             // day is still a signed day); an unreadable card leaves the task
             // state alone. A retired task route states that instead of a
-            // misleading "未签": only the card amount remains on the row.
+            // misleading "未签": only the card amount remains on the row —
+            // except when the card itself is confirmed claimed.
             const done = cardCounts
               ? (signin ? signin.status === "completed" : true) && cardTaken
               : signin?.status === "completed"
+            const cardClaimedAmount = card ? (card.claimed > 0 ? card.claimed : card.dailyAmount) : 0
             const display = taskRetired
-              ? `任务接口已下线${cardCounts ? `（+${fmtPoints(Math.max(0, card.dailyAmount))} 签到卡）` : ""}`
+              ? card?.status === "claimed"
+                ? `今日已签 ✓${cardClaimedAmount > 0 ? ` +${fmtPoints(cardClaimedAmount)}` : ""}`
+                : `任务接口已下线${cardCounts ? `（+${fmtPoints(Math.max(0, card.dailyAmount))} 签到卡）` : ""}`
               : done
                 ? `今日已签 ✓${reward ? ` +${fmtPoints(reward)}` : ""}`
                 : `今日未签${reward ? `（+${fmtPoints(reward)}）` : ""}`
@@ -3379,6 +3541,7 @@ export const _internal = {
   normalizeMaxTokens,
   normalizeSystemPrompt,
   rewriteIdentities,
+  rewriteAgentIdentityClause,
   findIgnoreAsciiCase,
   replaceAllIgnoreAsciiCase,
   catalogEntries,

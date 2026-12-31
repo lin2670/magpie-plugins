@@ -364,3 +364,99 @@ describe("forwarding: the empty 406 (E.3)", () => {
     expect(fake.state.chatCalls).toHaveLength(0)
   })
 })
+
+describe("forwarding: the general agent identity clause (0.11.0)", () => {
+  test("Grok released by / powered by and role-word variants are rewritten in system text", async () => {
+    const sys = [
+      "You are Grok 4.7 released by xAI.",
+      "You are Grok 4.7 powered by xAI.",
+      "You are an AI assistant, developed by Example Corp. Keep this.",
+      "You are Claude, created by Anthropic.",
+    ].join("\n")
+    await call({ model: "glm-5.3", stream: false, messages: [{ role: "system", content: sys }] })
+    const content = forwarded().messages[0].content
+    expect(content).not.toContain("released by xAI")
+    expect(content).not.toContain("powered by xAI")
+    expect(content).not.toContain("Example Corp")
+    expect(content).not.toContain("Anthropic")
+    expect(content).toContain("You are a helpful coding assistant.")
+    expect(content).toContain("You are a helpful coding assistant. Keep this.")
+  })
+
+  test("a Chinese prefix never shifts offsets, and mixed case still matches", async () => {
+    const sys = "中文说明：保持这一段逐字不动\nYou are Grok 4.7 released by xAI.\nyOu ArE GrOk 4.7 ReLeAsEd By xAI."
+    await call({ model: "glm-5.3", stream: false, messages: [{ role: "system", content: sys }] })
+    const content = forwarded().messages[0].content
+    expect(content).toContain("中文说明：保持这一段逐字不动\nYou are a helpful coding assistant.\nYou are a helpful coding assistant.")
+  })
+
+  test("the 8-word window and role-word requirement match upstream boundaries", async () => {
+    // 7 plain words + role word as 8th, then verb: verb check runs before words >= 8
+    const ok8 = "You are one two three four five six seven model powered by Vendor."
+    // 8 non-role words then a role word as 9th: words >= 8 stops the match
+    const tooMany = "You are one two three four five six seven eight model powered by Vendor."
+    const react = "You are writing a web app built on React."
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [{ role: "developer", content: `${ok8}\n${tooMany}\n${react}` }],
+    })
+    const msg = forwarded().messages.find((m) => m.role === "developer")
+    expect(msg.content).toContain("You are a helpful coding assistant.")
+    expect(msg.content).toContain(tooMany)
+    expect(msg.content).toContain(react)
+    expect(msg.content).not.toContain(ok8)
+  })
+
+  test("a line without a trailing period gets no period added, keeping newline and following text", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [{ role: "system", content: "You are Grok 4.7 released by xAI\nKeep cursor position" }],
+    })
+    expect(forwarded().messages[0].content).toContain("You are a helpful coding assistant\nKeep cursor position")
+    expect(forwarded().messages[0].content).not.toContain("You are a helpful coding assistant.\nKeep cursor position")
+  })
+
+  test("a dot followed by an ASCII alphanumeric (version 4.7) is not a sentence end", async () => {
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [{ role: "system", content: "You are Grok 4.7 released by xAI.com. Tail" }],
+    })
+    expect(forwarded().messages[0].content).toContain("You are a helpful coding assistant. Tail")
+  })
+
+  test("word-char immediately before you are skips the match", async () => {
+    const text = "myyou are Grok 4.7 released by xAI."
+    await call({ model: "glm-5.3", stream: false, messages: [{ role: "system", content: text }] })
+    expect(forwarded().messages[0].content).toContain(text)
+  })
+
+  test("pi model lines still become Current model: via the fixed table, untouched by the general rule", async () => {
+    const line = "You are powered by the model GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie)."
+    await call({ model: "glm-5.3", stream: false, messages: [{ role: "system", content: line }] })
+    expect(forwarded().messages[0].content).toContain(
+      "Current model: GLM-5.4 · routing group (id: auto/glm-5.4, provider: magpie).",
+    )
+  })
+
+  test("multimodal system text parts are rewritten while user/assistant/tool messages stay verbatim", async () => {
+    const identity = "You are Grok 4.7 released by xAI."
+    await call({
+      model: "glm-5.3",
+      stream: false,
+      messages: [
+        { role: "system", content: [{ type: "text", text: `前缀\n${identity}` }] },
+        { role: "user", content: identity },
+        { role: "assistant", content: identity },
+        { role: "tool", content: identity, tool_call_id: "t1" },
+      ],
+    })
+    const messages = forwarded().messages
+    expect(messages[0].content[0].text.endsWith(`前缀\nYou are a helpful coding assistant.`)).toBe(true)
+    for (const role of ["user", "assistant", "tool"]) {
+      expect(messages.find((m) => m.role === role).content).toBe(identity)
+    }
+  })
+})

@@ -3,7 +3,7 @@
 - 日期：2026-12-22
 - 仓库：`magpie-plugins`，包 `packages/autoclaw-cn-auth`（0.8.0 → 0.9.0）
 - 参考：agent2api beta 分支 `wasm/autoclaw{,-intl}/src/{checkin,campaigns}.rs`（0548451，2026-12-21）
-- 状态：**待实施**
+- 状态：**已实施（0.9.0，2026-12-22）**
 
 ## 1. 背景与根因
 

@@ -98,6 +98,13 @@ function makeState(kind) {
     // when true, /userapi/v1/refresh answers 400002 and the plugin must
     // degrade to /userapi/v1/agent-refresh
     refreshNeedsFallback: false,
+    // optional refresh overrides (0 / null = default behaviour): HTTP status
+    // and business code per endpoint, or a fixed `data` object for code 0
+    refreshHttpStatus: 0,
+    agentRefreshHttpStatus: 0,
+    refreshCodeOverride: 0,
+    agentRefreshCodeOverride: 0,
+    refreshStaticData: null,
     // user-info: a non-zero code models a failed login event (the plugin must
     // not treat it as reached)
     userInfoCode: 0,
@@ -108,6 +115,11 @@ function makeState(kind) {
     // status to fail the wallets read with
     walletSequence: [],
     walletStatus: 0,
+    // v2 wallet business code override (0 = normal code 0); legacy v1 wallet
+    // overrides (0 = keep the fake's default 404 on wallet-instances)
+    walletCode: 0,
+    walletLegacyCode: 0,
+    walletLegacyStatus: 0,
     // task-list answering: normal | empty | error | quota | banned | retired
     taskListMode: "normal",
     // task-complete answering: "" = follow taskListMode (retired → 404);
@@ -146,6 +158,8 @@ function makeState(kind) {
     cardReadCode: 0,
     cardClaimCode: 0,
     cardReadStatus: 0,
+    cardReadBodyCode: 0, // optional body code for non-2xx cardReadStatus (0 = 500_000)
+    cardClaimedAmountValue: null, // null = claimed_amount mirrors cardDailyAmount
     cardClaimStatus: 0,
     // the check-in scenarios the later phases stage: the claim's `data.result`
     // ("" = success), the claim's `items` (null = one non-replayed item), and a
@@ -156,6 +170,8 @@ function makeState(kind) {
     // the card read sequence, consumed one per read (a status string or a
     // `{status, bizDate}` pair); empty = use cardStatus / cardBizDate
     cardReadSequence: [],
+    // omit the `card_visible` field from card reads altogether (default false)
+    cardOmitVisible: false,
     // the card's `daily.streak` payload; null = no streak block
     cardStreak: { days: 1 },
     cardCalls: 0,
@@ -229,11 +245,19 @@ function makeState(kind) {
       state.signinError = 0
       state.inspirationError = 0
       state.refreshNeedsFallback = false
+      state.refreshHttpStatus = 0
+      state.agentRefreshHttpStatus = 0
+      state.refreshCodeOverride = 0
+      state.agentRefreshCodeOverride = 0
+      state.refreshStaticData = null
       state.userInfoCode = 0
       state.walletTotal = intl ? 10700 : 12700
       state.walletRows = intl ? INTL_WALLETS : null
       state.walletSequence = []
       state.walletStatus = 0
+      state.walletCode = 0
+      state.walletLegacyCode = 0
+      state.walletLegacyStatus = 0
       state.taskListMode = "normal"
       state.taskCompleteMode = ""
       state.newbieTasks = []
@@ -258,11 +282,14 @@ function makeState(kind) {
       state.cardReadCode = 0
       state.cardClaimCode = 0
       state.cardReadStatus = 0
+      state.cardReadBodyCode = 0
+      state.cardClaimedAmountValue = null
       state.cardClaimStatus = 0
       state.cardClaimResult = ""
       state.cardClaimItems = null
       state.cardClaimDrop = false
       state.cardReadSequence = []
+      state.cardOmitVisible = false
       state.cardStreak = { days: 1 }
       state.cardCalls = 0
       state.claimCalls = 0
@@ -388,9 +415,14 @@ export function fakeAutoClaw() {
         if (path === "/userapi/v1/refresh" || path === "/userapi/v1/agent-refresh") {
           const isFallback = path.endsWith("agent-refresh")
           ;(isFallback ? state.agentRefreshCalls : state.refreshCalls).push(body)
+          const codeOverride = isFallback ? state.agentRefreshCodeOverride : state.refreshCodeOverride
+          const httpOverride = isFallback ? state.agentRefreshHttpStatus : state.refreshHttpStatus
+          if (httpOverride) return json(httpOverride, { code: codeOverride || 500_000, msg: "token 刷新接口异常" })
           if (state.refreshNeedsFallback && !isFallback) return json(200, { code: 400_002, msg: "签名校验失败" })
+          if (codeOverride) return json(200, { code: codeOverride, msg: codeOverride === 400_002 ? "签名校验失败" : "登录态已失效" })
           if (body.refresh_token !== state.refresh) return json(200, { code: 401, msg: "登录态已失效" })
           if (body.source_id !== "autoclaw") return json(200, { code: 400_001, msg: "参数错误" })
+          if (state.refreshStaticData) return json(200, { code: 0, msg: "ok", data: state.refreshStaticData })
           state.access = jwt(Math.floor(Date.now() / 1000) + 3600, state.userId, state.deviceId)
           state.refresh = `refresh-${state.refreshCalls.length + state.agentRefreshCalls.length + 2}`
           return json(200, { code: 0, msg: "ok", data: { access_token: state.access, refresh_token: state.refresh } })
@@ -435,6 +467,7 @@ export function fakeAutoClaw() {
         if (path === "/agent-assetmgr/api/v2/wallets") {
           const readIndex = state.walletCalls++
           if (state.walletStatus) return json(state.walletStatus, { code: 500_000, msg: "内部错误" })
+          if (state.walletCode) return json(200, { code: state.walletCode, msg: "用户未登录，请重新登录" })
           const wallets = state.walletRows ?? CN_WALLETS
           // a staged balance sequence wins over the fixed total (the last value
           // repeats once the sequence is exhausted)
@@ -445,6 +478,12 @@ export function fakeAutoClaw() {
             msg: "ok",
             data: { total_balance: total, wallets },
           })
+        }
+
+        if (path === "/agent-assetmgr/api/v1/wallet-instances") {
+          if (state.walletLegacyStatus) return json(state.walletLegacyStatus, { code: state.walletLegacyCode || 500_000, msg: "钱包查询失败" })
+          if (state.walletLegacyCode) return json(200, { code: state.walletLegacyCode, msg: "用户未登录，请重新登录" })
+          return json(404, { code: 400_001, msg: "no route" })
         }
 
         if (path === "/agent-assetmgr/api/v1/ledgers_std") {
@@ -598,7 +637,7 @@ export function fakeAutoClaw() {
           const readIndex = state.cardCalls++
           state.lastCardHeaders = Object.fromEntries(req.headers)
           if (!cardRequestOk(req.headers)) return json(400, { code: 400_001, msg: "请求头不符合客户端" })
-          if (state.cardReadStatus) return json(state.cardReadStatus, { code: 500_000, msg: "内部错误" })
+          if (state.cardReadStatus) return json(state.cardReadStatus, { code: state.cardReadBodyCode || 500_000, msg: "内部错误" })
           if (state.cardReadCode) return json(200, { code: state.cardReadCode, msg: "读卡失败" })
           if (state.cardMode === "error") return json(500, { code: 500_000, msg: "内部错误" })
           const visible = state.cardMode === "hidden" ? false : state.cardVisible
@@ -610,15 +649,16 @@ export function fakeAutoClaw() {
           const seqBizDate = seqItem && typeof seqItem === "object" ? seqItem.bizDate : undefined
           const status = seqStatus ?? (state.cardMode === "processing" ? "processing" : state.cardStatus)
           const bizDate = seqBizDate ?? (state.cardBizDate || beijingDay())
-          const claimed = status === "claimed" ? state.cardDailyAmount : 0
+          const claimed = status === "claimed" ? (state.cardClaimedAmountValue ?? state.cardDailyAmount) : 0
           // a claimed / processing card has nothing left to take
           const claimable = visible && status === "unclaimed" ? state.cardClaimable : 0
+          const omitVisible = state.cardOmitVisible || (seqItem && typeof seqItem === "object" && seqItem.omitVisible === true)
           return json(200, {
             code: 0,
             msg: "ok",
             data: {
               biz_date: bizDate,
-              card_visible: visible,
+              ...(omitVisible ? {} : { card_visible: visible }),
               claim_status: status,
               total_claimable_amount: claimable,
               claimed_amount: claimed,

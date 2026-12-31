@@ -364,3 +364,37 @@ describe("intl account isolation and the UA guard", () => {
     expect(p["User-Agent"]).toMatch(/^AutoClaw\//)
   })
 })
+
+describe("0.11.0 intl spot checks for upstream auth-code protections", () => {
+  test("intl refresh code 400000 throws expired on the intl host only", async () => {
+    fake.intlState.refreshCodeOverride = 400_000
+    await expect(
+      plugin.auth.refresh({ type: "oauth", access: fake.intlState.access, refresh: "intl-r-1" }),
+    ).rejects.toMatchObject({ signIn: "expired" })
+    expect(fake.intlState.refreshCalls.length).toBe(1)
+    expect(fake.state.refreshCalls.length).toBe(0)
+  })
+
+  test("intl auth.refresh without refresh token throws expired", async () => {
+    await expect(plugin.auth.refresh({ type: "oauth", access: fake.intlState.access, refresh: "" })).rejects.toMatchObject({
+      signIn: "expired",
+    })
+  })
+
+  test("intl non-2xx refresh with body 400000 throws expired", async () => {
+    fake.intlState.refreshHttpStatus = 403
+    fake.intlState.refreshCodeOverride = 400_000
+    await expect(
+      plugin.auth.refresh({ type: "oauth", access: fake.intlState.access, refresh: "intl-r-2" }),
+    ).rejects.toMatchObject({ signIn: "expired" })
+  })
+
+  test("intl usage wallet 200 + 410000 returns signIn expired on the intl host", async () => {
+    fake.intlState.walletCode = 410_000
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.signIn).toBe("expired")
+    expect(usage.error).toContain("重新登录")
+    expect(fake.intlState.walletCalls).toBe(1)
+    expect(fake.state.walletCalls).toBe(0)
+  })
+})

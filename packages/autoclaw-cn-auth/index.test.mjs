@@ -1815,3 +1815,200 @@ describe("newbie tasks (identity-tasks)", () => {
     expect(fake.state.identityCompleteCalls).toBe(0)
   })
 })
+
+describe("0.11.0 renewal failure and credential-progress guards", () => {
+  const oauthAuth = (over = {}) => ({
+    type: "oauth",
+    access: fake.state.access,
+    refresh: fake.state.refresh,
+    deviceId: fake.state.deviceId,
+    expires: Date.now() + 3600e3,
+    ...over,
+  })
+
+  test("refresh business code 400000 and 401 throw signIn expired on both hook and renewTokens", async () => {
+    for (const code of [400_000, 401]) {
+      fake.state.refreshCodeOverride = code
+      await expect(plugin.auth.refresh(oauthAuth({ refresh: `r-hook-${code}` }))).rejects.toMatchObject({ signIn: "expired" })
+      await expect(_internal.renewTokens(oauthAuth(), _internal.CN_REGION)).rejects.toMatchObject({ signIn: "expired" })
+      fake.state.refreshCodeOverride = 0
+    }
+  })
+
+  test("non-2xx refresh responses carrying 410000 or 400000 in the body throw expired", async () => {
+    fake.state.refreshHttpStatus = 400
+    fake.state.refreshCodeOverride = 410_000
+    await expect(plugin.auth.refresh(oauthAuth({ refresh: "r-http400" }))).rejects.toMatchObject({ signIn: "expired" })
+
+    fake.state.refreshHttpStatus = 403
+    fake.state.refreshCodeOverride = 400_000
+    await expect(_internal.renewTokens(oauthAuth(), _internal.CN_REGION)).rejects.toMatchObject({ signIn: "expired" })
+  })
+
+  test("a chat 401 force-refresh meeting 400000 answers 401 with X-Magpie-Sign-In: expired, not 502", async () => {
+    saved = oauthAuth({ access: "stale" })
+    fake.state.refreshCodeOverride = 400_000
+    const loader = await plugin.auth.loader(getAuth)
+    const res = await loader.fetch(`${fake.proxyBase}/chat/completions`, {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.3", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    expect(res.status).toBe(401)
+    expect(res.headers.get("x-magpie-sign-in")).toBe("expired")
+    expect(fake.state.chatCalls.length).toBe(0)
+  })
+
+  test("400002 (including fallback failure), 410004, HTTP 500 and network errors are not expired", async () => {
+    fake.state.refreshCodeOverride = 400_002
+    fake.state.agentRefreshCodeOverride = 400_002
+    await expect(_internal.renewTokens(oauthAuth())).rejects.not.toMatchObject({ signIn: "expired" })
+    expect(fake.state.agentRefreshCalls.length).toBe(1)
+
+    fake.state.agentRefreshCodeOverride = 0
+    fake.state.agentRefreshHttpStatus = 500
+    await expect(_internal.renewTokens(oauthAuth())).rejects.not.toMatchObject({ signIn: "expired" })
+
+    fake.state.refreshCodeOverride = 410_004
+    await expect(_internal.renewTokens(oauthAuth())).rejects.toMatchObject({
+      message: expect.stringContaining("code=410004"),
+    })
+    await expect(_internal.renewTokens(oauthAuth())).rejects.not.toMatchObject({ signIn: "expired" })
+
+    fake.state.refreshCodeOverride = 0
+    fake.state.refreshHttpStatus = 500
+    await expect(_internal.renewTokens(oauthAuth())).rejects.not.toMatchObject({ signIn: "expired" })
+  })
+
+  test("auth.refresh without a refresh token throws expired while non-oauth still resolves undefined", async () => {
+    await expect(plugin.auth.refresh(oauthAuth({ refresh: "" }))).rejects.toMatchObject({ signIn: "expired" })
+    await expect(plugin.auth.refresh({ type: "api", access: "k" })).resolves.toBeUndefined()
+  })
+
+  test("unchanged non-JWT credentials (no exp) are refused as expired", async () => {
+    fake.state.refreshStaticData = { access_token: "opaque-unchanged", refresh_token: fake.state.refresh }
+    await expect(
+      _internal.renewTokens({ access: "opaque-unchanged", refresh: fake.state.refresh, expires: Date.now() + 3600e3 }),
+    ).rejects.toMatchObject({
+      signIn: "expired",
+      message: expect.stringContaining("旧凭据"),
+    })
+  })
+
+  test("an expired new JWT is refused even when the refresh token changed", async () => {
+    const pastJwt = `h.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) - 60 })).toString("base64url")}.s`
+    fake.state.refreshStaticData = { access_token: pastJwt, refresh_token: "brand-new-refresh" }
+    await expect(
+      _internal.renewTokens({ access: "old-access", refresh: fake.state.refresh, expires: Date.now() + 3600e3 }),
+    ).rejects.toMatchObject({ signIn: "expired" })
+  })
+
+  test("unchanged JWT with a future exp is accepted", async () => {
+    fake.state.refreshStaticData = { access_token: fake.state.access, refresh_token: fake.state.refresh }
+    const next = await _internal.renewTokens({
+      access: fake.state.access,
+      refresh: fake.state.refresh,
+      expires: Date.now() + 3600e3,
+    })
+    expect(next.access).toBe(fake.state.access)
+    expect(next.expires).toBeGreaterThan(Date.now() + 3000e3)
+  })
+
+  test("changed opaque non-JWT tokens are accepted with the old expires fallback", async () => {
+    const fallbackExp = Date.now() + 1200e3
+    fake.state.refreshStaticData = { access_token: "opaque-new-access", refresh_token: "opaque-new-refresh" }
+    const next = await _internal.renewTokens({ access: "opaque-old-access", refresh: fake.state.refresh, expires: fallbackExp })
+    expect(next.access).toBe("opaque-new-access")
+    expect(next.refresh).toBe("opaque-new-refresh")
+    expect(next.expires).toBe(fallbackExp)
+  })
+})
+
+describe("0.11.0 wallet auth codes and card claimed reconciliation", () => {
+  test("usage v2 wallet 200 + code 410000 returns signIn expired and a re-login error", async () => {
+    fake.state.walletCode = 410_000
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.signIn).toBe("expired")
+    expect(usage.error).toContain("重新登录")
+    expect(usage.windows).toBeUndefined()
+  })
+
+  test("usage v2 non-auth code falling back to legacy wallet auth code (200 or HTTP 403) also reports expired", async () => {
+    fake.state.walletCode = 500_001
+    fake.state.walletLegacyCode = 410_000
+    const u1 = await plugin.auth.usage(getAuth)
+    expect(u1.signIn).toBe("expired")
+    expect(u1.error).toContain("重新登录")
+
+    fake.state.walletLegacyCode = 400_000
+    fake.state.walletLegacyStatus = 403
+    const u2 = await plugin.auth.usage(getAuth)
+    expect(u2.signIn).toBe("expired")
+    expect(u2.error).toContain("重新登录")
+  })
+
+  test("usage v2 non-auth failure with ordinary legacy failure stays kept (not over-marked expired)", async () => {
+    fake.state.walletCode = 500_001
+    fake.state.walletLegacyStatus = 500
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.signIn).toBe("kept")
+  })
+
+  test("reading the card with business code 410000 or non-2xx auth body throws expired and ends checkin", async () => {
+    cardOn()
+    fake.state.cardReadCode = 410_000
+    await expect(_internal.readCheckinCard(fake.state.access)).rejects.toMatchObject({ signIn: "expired" })
+    await expect(plugin.auth.checkin(getAuth)).rejects.toMatchObject({ signIn: "expired" })
+    expect(fake.state.claimCalls).toBe(0)
+    expect(fake.state.taskListCalls).toBe(0)
+
+    fake.state.cardReadCode = 0
+    fake.state.cardReadStatus = 403
+    fake.state.cardReadBodyCode = 410_000
+    await expect(_internal.readCheckinCard(fake.state.access)).rejects.toMatchObject({ signIn: "expired" })
+  })
+
+  test("reconcile confirms a claimed card even when card_visible is omitted", async () => {
+    cardOn()
+    fake.state.cardClaimCode = 699_999 // unknown code → reconcileCardClaim
+    fake.state.signinDone = true // the card alone is claimed this round
+    fake.state.walletSequence = [12_700, 13_000] // +300 balance confirms the credit
+    fake.state.cardReadSequence = [{ status: "unclaimed" }, { status: "claimed", omitVisible: true }]
+    const result = await plugin.auth.checkin(getAuth)
+    expect(result.outcome).toBe("claimed")
+    expect(result.credit).toBe(300)
+    expect(result.message).toContain("签到卡 +300")
+    expect(fake.state.claimCalls).toBe(1)
+  })
+
+  test("verifyCardClaim confirms a claimed read-back without card_visible as serverVerified", async () => {
+    cardOn()
+    fake.state.cardReadSequence = [{ status: "unclaimed" }, { status: "claimed", omitVisible: true }]
+    const verdict = await _internal.claimCheckinCard(fake.state.access, "3f7a1c2e-1b2c-4d5e-8f90-1234567890ab")
+    expect(verdict).toEqual({ kind: "claimed", amount: 300, serverVerified: true })
+  })
+
+  test("dayNotTurned still wins over an omitted-visible claimed card in reconciliation", async () => {
+    cardOn({ cardStatus: "claimed", cardBizDate: "2000-01-01", cardOmitVisible: true, cardClaimCode: 699_999 })
+    const verdict = await _internal.claimCheckinCard(fake.state.access, "3f7a1c2e-1b2c-4d5e-8f90-1234567890ab")
+    expect(verdict.kind).toBe("failed")
+  })
+
+  test("usage shows 今日已签 ✓ +300 for a claimed card when tasks are retired, with or without card_visible", async () => {
+    fake.state.taskListMode = "retired"
+    cardOn({ cardStatus: "claimed", cardClaimable: 0 })
+    const u1 = await plugin.auth.usage(getAuth)
+    expect(u1.windows.find((w) => w.name === "每日签到").display).toBe("今日已签 ✓ +300")
+
+    _internal.cardCache.clear()
+    cardOn({ cardStatus: "claimed", cardClaimable: 0, cardOmitVisible: true })
+    const u2 = await plugin.auth.usage(getAuth)
+    expect(u2.windows.find((w) => w.name === "每日签到").display).toBe("今日已签 ✓ +300")
+  })
+
+  test("usage retired row for an omitted-visible claimed card falls back to dailyAmount when claimed_amount is 0", async () => {
+    fake.state.taskListMode = "retired"
+    cardOn({ cardStatus: "claimed", cardOmitVisible: true, cardDailyAmount: 600, cardClaimedAmountValue: 0 })
+    const usage = await plugin.auth.usage(getAuth)
+    expect(usage.windows.find((w) => w.name === "每日签到").display).toBe("今日已签 ✓ +600")
+  })
+})
